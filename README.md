@@ -6,7 +6,7 @@ This repository houses the code and data to accompany the [Jamel Saadaoui's **Ec
 
 |Blog Topic (EconMacro link) |Codes and Data (Github Repository)|Date|
 |:----|:----|:----|
-|[Black Marble in Stata](https://www.jamelsaadaoui.com/mapping-china-nighttime-lights-stata-black-marble/)| ["Mapping China’s Nighttime Lights in Stata: From Provinces to Prefectures"](https://github.com/JamelSaadaoui/EconMacroBlog/tree/main/China_BlackMarble_Stata) | December 2026 |
+|[Black Marble in Stata](https://www.jamelsaadaoui.com/mapping-china-nighttime-lights-stata-black-marble/)| ["Mapping China’s Nighttime Lights in Stata: From Provinces to Prefectures"](https://github.com/JamelSaadaoui/EconMacroBlog/tree/main/China_BlackMarble_Stata) | December 4, 2026 |
 |[FX Mathematica](https://www.jamelsaadaoui.com/inflation-targeting-and-real-exchange-rates-from-equations-to-mathematica/#ahn-running)| ["Inflation Targeting and Real Exchange Rates: From Equations to Mathematica"](https://github.com/JamelSaadaoui/EconMacroBlog/tree/main/InflationTargetingandRealExchangeRates) | September 6, 2026|
 |[Threshold Stata](https://www.jamelsaadaoui.com/1001-downloads-later-revisiting-the-bank-credit-growth-threshold-in-asean-with-xtthreshold/)| ["1,001 Downloads Later: Revisiting the Bank Credit–Growth Threshold in ASEAN with xtthreshold"](https://github.com/JamelSaadaoui/EconMacroBlog/blob/main/Bank_Credit_Growth_Threshold_in_ASEAN_with_xtthreshold/xtthreshold_asean_blog.do) | August 15, 2026|
 |[DATA Stata](https://www.jamelsaadaoui.com/inspect-combine-and-link-data-in-stata/)| ["Inspect, Combine, and Link Data in Stata"](https://github.com/JamelSaadaoui/EconMacroBlog/tree/main/Inspect_Combine_and_Link) | August 3, 2026|
