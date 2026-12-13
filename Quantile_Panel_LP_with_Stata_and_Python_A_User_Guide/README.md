@@ -1,4 +1,4 @@
-# Quantile local projections in Stata with HiGHS
+# Quantile panel local projections in Stata with HiGHS
 
 ## Run the examples
 
