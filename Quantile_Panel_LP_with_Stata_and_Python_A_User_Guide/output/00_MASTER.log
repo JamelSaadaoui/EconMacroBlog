@@ -1,0 +1,2999 @@
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+      name:  qlp_master
+       log:  C:\Users\jamel\Dropbox\Latex\PROJECTS\27-01-quantile-lp\Quantile_LP_Stata_Python_V2\output/00_MASTER.log
+  log type:  text
+ opened on:  13 Dec 2026, 08:25:00
+
+. local started = clock(c(current_date) + " " + c(current_time), "DMYhms")
+
+. 
+. **# 1. Estimate the individual EE figures from source data
+. do "code/Figure_06_EE_Raw_Bond_Yields_Q20.do" ///
+>     "`root'" "`breps'" "`python_exec'"
+
+. **# Figure 06. EE specification with raw annual bond yields at the 20th percentile
+. * Saadaoui, Beirne, Park and Uddin (2026), Energy Economics 155, 109180.
+. * ReplicationEE_V2.do gives the published mean specification.
+. * The dynamic specification is unchanged; the outcome is in raw units.
+. version 17.0
+
+. args project_root breps python_exec
+
+. clear
+
+. set more off
+
+. set scheme s1color
+
+. capture graph set window fontface "Palatino Linotype"
+
+. 
+. 
+. **# 1. Settings and paths
+. local q 20
+
+. local y bonds3
+
+. local reps 199
+
+. local seed 76310
+
+. local hmax 5
+
+. local stem "Figure_06_EE_Raw_Bond_Yields_Q20"
+
+. if "`project_root'" != "" quietly cd "`project_root'"
+
+. local here = subinstr(c(pwd), char(92), "/", .)
+
+. if lower(substr("`here'", -5, 5)) == "/code" quietly cd ..
+
+. if "`breps'" != "" local reps = real("`breps'")
+
+. if missing(`reps') | `reps' < 25 | `reps' != floor(`reps') exit 198
+
+. capture mkdir "output"
+
+. 
+. * Stata detects Python. Optionally supply its absolute path as argument 3.
+. * This sets Python for the current Stata session, not permanently.
+. if "`python_exec'" != "" capture python set exec "`python_exec'"
+
+. capture python which scipy
+
+. if _rc {
+.     di as error "Set Python in Stata and install NumPy and SciPy."
+.     di as error "Use python query or see README.md."
+.     exit 499
+. }
+
+. 
+. **# 2. Journal data and exact baseline design
+. * The journal command uses levels, yl(1), sl(3), and 5 fixed leads.
+. * Use archived raw bonds3 in percent as both the future outcome and its lag.
+. * Dvul100 = 1 is a rise of 0.01 in the underlying ND-GAIN score.
+. use "data/emft-adb-new-v3.dta", clear
+
+. isid imfcode period
+
+. xtset imfcode period
+
+Panel variable: imfcode (strongly balanced)
+ Time variable: period, 1990 to 2022
+         Delta: 1 unit
+
+. gen vul100 = 100*vul
+(1,599 missing values generated)
+
+. gen Dvul100 = D.vul100
+(1,783 missing values generated)
+
+. merge 1:1 imfcode period using "data/emdat.dta", keep(1 3) nogen
+
+    Result                      Number of obs
+    -----------------------------------------
+    Not matched                           264
+        from master                       264  
+        from using                          0  
+
+    Matched                             6,303  
+    -----------------------------------------
+
+. xtset imfcode period
+
+Panel variable: imfcode (strongly balanced)
+ Time variable: period, 1990 to 2022
+         Delta: 1 unit
+
+. 
+. * Form leads and lags before sampling whole country histories.
+. gen lag_y = L.`y'
+(4,387 missing values generated)
+
+. local x lag_y
+
+. forvalues j = 1/3 {
+  2.     gen lag_shock`j' = L`j'.Dvul100
+  3.     local x `x' lag_shock`j'
+  4. }
+(1,783 missing values generated)
+(1,967 missing values generated)
+(2,151 missing values generated)
+
+. forvalues j = 1/5 {
+  2.     gen lead_shock`j' = F`j'.Dvul100
+  3.     local x `x' lead_shock`j'
+  4. }
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+
+. forvalues h = 0/`hmax' {
+  2.     gen lhs`h' = F`h'.`y'
+  3. }
+(4,387 missing values generated)
+(4,387 missing values generated)
+(4,387 missing values generated)
+(4,387 missing values generated)
+(4,424 missing values generated)
+(4,469 missing values generated)
+
+. keep imfcode period Dvul100 `x' lhs*
+
+. sort imfcode period
+
+. 
+. **# 3. Quantile LP using the HiGHS solver from Stata
+. * Solve the same check-loss regression with country and year indicators.
+. * Bootstrap whole countries: weights count each country's appearances.
+. * Both quantiles use the same country resamples at a given horizon.
+. * The 90% bands are pointwise, not tests of quantile differences.
+. tempfile estimates
+
+. python:
+----------------------------------------------- python (type end to exit) -------------------------------------------------------------------------------------------------------------------------------
+>>> import os
+>>> os.environ["OPENBLAS_NUM_THREADS"] = "1"
+>>> os.environ["OMP_NUM_THREADS"] = "1"
+>>> import csv
+>>> import warnings
+>>> import numpy as np
+>>> from scipy import sparse
+>>> from scipy.optimize import linprog, OptimizeWarning
+>>> from sfi import Data, Macro
+>>> 
+>>> q = int(Macro.getLocal("q"))
+>>> tau = q / 100
+>>> reps = int(Macro.getLocal("reps"))
+>>> hmax = int(Macro.getLocal("hmax"))
+>>> seed = int(Macro.getLocal("seed"))
+>>> x = Macro.getLocal("x").split()
+>>> columns = ["imfcode", "period", "Dvul100", *x]
+>>> columns += [f"lhs{h}" for h in range(hmax + 1)]
+>>> panel = np.asarray(Data.get(var=columns, missingval=np.nan), dtype=float)
+>>> k = len(x) + 3
+>>> 
+>>> def indicators(labels):
+...     # Drop one base indicator; add a common intercept below.
+...     levels, codes = np.unique(labels, return_inverse=True)
+...     mask = codes > 0
+...     return sparse.csr_matrix(
+...         (np.ones(mask.sum()), (np.flatnonzero(mask), codes[mask] - 1)),
+...         shape=(len(labels), len(levels) - 1),
+...     )
+... 
+>>> def fit_quantile(y, X, Xt, w):
+...     # Dual of weighted quantile regression: max y'v, X'v=(1-tau)X'w.
+...     # Recover the slopes from the equality-constraint multipliers.
+...     rhs = (1 - tau) * (Xt @ w)
+...     bounds = np.column_stack((np.zeros(len(w)), w))
+...     for method in ("highs-ipm", "highs-ds"):
+...         with warnings.catch_warnings():
+...             warnings.filterwarnings("ignore", category=OptimizeWarning)
+...             sol = linprog(-y, A_eq=Xt, b_eq=rhs, bounds=bounds,
+...                           method=method, options={"threads": 1})
+...         if not sol.success:
+...             continue
+...         beta = -sol.eqlin.marginals
+...         u = y - X @ beta
+...         loss = np.sum(w * np.maximum(tau * u, (tau - 1) * u))
+...         dual = -sol.fun - (1 - tau) * np.dot(w, y)
+...         if abs(loss - dual) <= 1e-6 * max(1.0, loss):
+...             return float(beta[0])
+...     raise RuntimeError("HiGHS could not verify the quantile fit.")
+... 
+>>> with open(Macro.getLocal("estimates"), "w", newline="") as f:
+...     out = csv.writer(f)
+...     out.writerow(["quantile", "horizon", "n", "countries", "draws",
+...                   "estimate", "lo90", "hi90"])
+...     for h in range(hmax + 1):
+...         # Complete cases at each horizon, not a balanced panel.
+...         cols = list(range(k)) + [k + h]
+...         z = panel[:, cols]
+...         z = z[np.isfinite(z).all(axis=1)]
+...         y = z[:, -1]
+...         a = np.column_stack((z[:, 2:-1], np.ones(len(y))))
+...         X = sparse.hstack((a, indicators(z[:, 0]), indicators(z[:, 1])),
+...                           format="csr")
+...         Xt = X.T.tocsr()
+...         g = np.unique(z[:, 0], return_inverse=True)[1]
+...         G = int(g.max()) + 1
+...         estimate = fit_quantile(y, X, Xt, np.ones(len(y)))
+...         rng = np.random.default_rng(seed + h)
+...         draws = []
+...         # A failed primal/dual check stops the run, rather than silently
+...         # dropping a draw and constructing bands on selected samples.
+...         for j in range(reps):
+...             country_weights = np.bincount(rng.integers(G, size=G),
+...                                           minlength=G)
+...             draws.append(fit_quantile(y, X, Xt, country_weights[g]))
+...         lo90, hi90 = np.quantile(draws, [.05, .95])
+...         out.writerow([q, h, len(y), G, len(draws), estimate,
+...                       lo90, hi90])
+...         print(f"Q{q}, h={h}: {len(draws)}/{reps} checked draws.", flush=True)
+55
+79
+Q20, h=0: 199/199 checked draws.
+76
+Q20, h=1: 199/199 checked draws.
+77
+Q20, h=2: 199/199 checked draws.
+78
+Q20, h=3: 199/199 checked draws.
+77
+Q20, h=4: 199/199 checked draws.
+79
+Q20, h=5: 199/199 checked draws.
+>>> end
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+. **# 4. Export the estimates and publication-size plots
+. * Estimate is the slope per +1 in 100 times the change in ND-GAIN.
+. * Bands do not test equality across horizons or across quantiles.
+. import delimited using "`estimates'", clear asdouble
+(encoding automatically selected: ISO-8859-1)
+(8 vars, 6 obs)
+
+. isid horizon
+
+. gen int reps_requested = `reps'
+
+. export excel using "output/`stem'.xlsx", firstrow(variables) replace
+file output/Figure_06_EE_Raw_Bond_Yields_Q20.xlsx saved
+
+. local headline "Climate vulnerability and bond yields"
+
+. local units "Yield response (percentage points)"
+
+. local yticks "#7"
+
+. local detail "Raw annual yields, without transformation or winsorization."
+
+. 
+. * Use the RFS palette and line styles, with matched scales within outcomes.
+. local linecolor navy
+
+. local pattern dash
+
+. if `q' == 80 {
+.     local linecolor maroon
+.     local pattern longdash
+. }
+
+. twoway ///
+>     (rarea hi90 lo90 horizon, fcolor(`linecolor'%12) ///
+>         lcolor(`linecolor'%34) lwidth(vthin)) ///
+>     (line estimate horizon, lcolor(`linecolor') ///
+>         lpattern(`pattern') lwidth(medthick)), ///
+>     title("`headline'", size(medium)) ///
+>     subtitle("Conditional `q'th percentile", size(small)) ///
+>     xtitle("Years ahead", size(small)) ///
+>     ytitle("`units'", size(small)) ///
+>     xlabel(0(1)5, labsize(small)) ///
+>     ylabel(`yticks', angle(horizontal) format(%5.2f) ///
+>         labsize(small) grid glcolor(gs14) glwidth(vthin)) ///
+>     yline(0, lcolor(gs7) lpattern(shortdash) lwidth(thin)) ///
+>     legend(off) graphregion(color(white)) plotregion(color(white)) ///
+>     note("One-unit increase in annual vulnerability change. 90% pointwise country-bootstrap band." ///
+>         "`detail'", size(vsmall)) ///
+>     xsize(7) ysize(4.4) name(eeqlp, replace)
+
+. graph export "output/`stem'.pdf", name(eeqlp) replace
+file output/Figure_06_EE_Raw_Bond_Yields_Q20.pdf saved as PDF format
+
+. graph export "output/`stem'.png", name(eeqlp) width(2400) replace
+file output/Figure_06_EE_Raw_Bond_Yields_Q20.png saved as PNG format
+
+. 
+end of do-file
+
+. do "code/Figure_06_EE_Raw_Bond_Yields_Q50.do" ///
+>     "`root'" "`breps'" "`python_exec'"
+
+. **# Figure 06. EE specification with raw annual bond yields at the 50th percentile
+. * Saadaoui, Beirne, Park and Uddin (2026), Energy Economics 155, 109180.
+. * ReplicationEE_V2.do gives the published mean specification.
+. * The dynamic specification is unchanged; the outcome is in raw units.
+. version 17.0
+
+. args project_root breps python_exec
+
+. clear
+
+. set more off
+
+. set scheme s1color
+
+. capture graph set window fontface "Palatino Linotype"
+
+. 
+. 
+. **# 1. Settings and paths
+. local q 50
+
+. local y bonds3
+
+. local reps 199
+
+. local seed 76310
+
+. local hmax 5
+
+. local stem "Figure_06_EE_Raw_Bond_Yields_Q50"
+
+. if "`project_root'" != "" quietly cd "`project_root'"
+
+. local here = subinstr(c(pwd), char(92), "/", .)
+
+. if lower(substr("`here'", -5, 5)) == "/code" quietly cd ..
+
+. if "`breps'" != "" local reps = real("`breps'")
+
+. if missing(`reps') | `reps' < 25 | `reps' != floor(`reps') exit 198
+
+. capture mkdir "output"
+
+. 
+. * Stata detects Python. Optionally supply its absolute path as argument 3.
+. * This sets Python for the current Stata session, not permanently.
+. if "`python_exec'" != "" capture python set exec "`python_exec'"
+
+. capture python which scipy
+
+. if _rc {
+.     di as error "Set Python in Stata and install NumPy and SciPy."
+.     di as error "Use python query or see README.md."
+.     exit 499
+. }
+
+. 
+. **# 2. Journal data and exact baseline design
+. * The journal command uses levels, yl(1), sl(3), and 5 fixed leads.
+. * Use archived raw bonds3 in percent as both the future outcome and its lag.
+. * Dvul100 = 1 is a rise of 0.01 in the underlying ND-GAIN score.
+. use "data/emft-adb-new-v3.dta", clear
+
+. isid imfcode period
+
+. xtset imfcode period
+
+Panel variable: imfcode (strongly balanced)
+ Time variable: period, 1990 to 2022
+         Delta: 1 unit
+
+. gen vul100 = 100*vul
+(1,599 missing values generated)
+
+. gen Dvul100 = D.vul100
+(1,783 missing values generated)
+
+. merge 1:1 imfcode period using "data/emdat.dta", keep(1 3) nogen
+
+    Result                      Number of obs
+    -----------------------------------------
+    Not matched                           264
+        from master                       264  
+        from using                          0  
+
+    Matched                             6,303  
+    -----------------------------------------
+
+. xtset imfcode period
+
+Panel variable: imfcode (strongly balanced)
+ Time variable: period, 1990 to 2022
+         Delta: 1 unit
+
+. 
+. * Form leads and lags before sampling whole country histories.
+. gen lag_y = L.`y'
+(4,387 missing values generated)
+
+. local x lag_y
+
+. forvalues j = 1/3 {
+  2.     gen lag_shock`j' = L`j'.Dvul100
+  3.     local x `x' lag_shock`j'
+  4. }
+(1,783 missing values generated)
+(1,967 missing values generated)
+(2,151 missing values generated)
+
+. forvalues j = 1/5 {
+  2.     gen lead_shock`j' = F`j'.Dvul100
+  3.     local x `x' lead_shock`j'
+  4. }
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+
+. forvalues h = 0/`hmax' {
+  2.     gen lhs`h' = F`h'.`y'
+  3. }
+(4,387 missing values generated)
+(4,387 missing values generated)
+(4,387 missing values generated)
+(4,387 missing values generated)
+(4,424 missing values generated)
+(4,469 missing values generated)
+
+. keep imfcode period Dvul100 `x' lhs*
+
+. sort imfcode period
+
+. 
+. **# 3. Quantile LP using the HiGHS solver from Stata
+. * Solve the same check-loss regression with country and year indicators.
+. * Bootstrap whole countries: weights count each country's appearances.
+. * The same seed gives matched country resamples across quantiles.
+. * The 90% bands are pointwise, not tests of quantile differences.
+. tempfile estimates
+
+. python:
+----------------------------------------------- python (type end to exit) -------------------------------------------------------------------------------------------------------------------------------
+>>> import os
+>>> os.environ["OPENBLAS_NUM_THREADS"] = "1"
+>>> os.environ["OMP_NUM_THREADS"] = "1"
+>>> import csv
+>>> import warnings
+>>> import numpy as np
+>>> from scipy import sparse
+>>> from scipy.optimize import linprog, OptimizeWarning
+>>> from sfi import Data, Macro
+>>> 
+>>> q = int(Macro.getLocal("q"))
+>>> tau = q / 100
+>>> reps = int(Macro.getLocal("reps"))
+>>> hmax = int(Macro.getLocal("hmax"))
+>>> seed = int(Macro.getLocal("seed"))
+>>> x = Macro.getLocal("x").split()
+>>> columns = ["imfcode", "period", "Dvul100", *x]
+>>> columns += [f"lhs{h}" for h in range(hmax + 1)]
+>>> panel = np.asarray(Data.get(var=columns, missingval=np.nan), dtype=float)
+>>> k = len(x) + 3
+>>> 
+>>> def indicators(labels):
+...     # Drop one base indicator; add a common intercept below.
+...     levels, codes = np.unique(labels, return_inverse=True)
+...     mask = codes > 0
+...     return sparse.csr_matrix(
+...         (np.ones(mask.sum()), (np.flatnonzero(mask), codes[mask] - 1)),
+...         shape=(len(labels), len(levels) - 1),
+...     )
+... 
+>>> def fit_quantile(y, X, Xt, w):
+...     # Dual of weighted quantile regression: max y'v, X'v=(1-tau)X'w.
+...     # Recover the slopes from the equality-constraint multipliers.
+...     rhs = (1 - tau) * (Xt @ w)
+...     bounds = np.column_stack((np.zeros(len(w)), w))
+...     for method in ("highs-ipm", "highs-ds"):
+...         with warnings.catch_warnings():
+...             warnings.filterwarnings("ignore", category=OptimizeWarning)
+...             sol = linprog(-y, A_eq=Xt, b_eq=rhs, bounds=bounds,
+...                           method=method, options={"threads": 1})
+...         if not sol.success:
+...             continue
+...         beta = -sol.eqlin.marginals
+...         u = y - X @ beta
+...         loss = np.sum(w * np.maximum(tau * u, (tau - 1) * u))
+...         dual = -sol.fun - (1 - tau) * np.dot(w, y)
+...         if abs(loss - dual) <= 1e-6 * max(1.0, loss):
+...             return float(beta[0])
+...     raise RuntimeError("HiGHS could not verify the quantile fit.")
+... 
+>>> with open(Macro.getLocal("estimates"), "w", newline="") as f:
+...     out = csv.writer(f)
+...     out.writerow(["quantile", "horizon", "n", "countries", "draws",
+...                   "estimate", "lo90", "hi90"])
+...     for h in range(hmax + 1):
+...         # Complete cases at each horizon, not a balanced panel.
+...         cols = list(range(k)) + [k + h]
+...         z = panel[:, cols]
+...         z = z[np.isfinite(z).all(axis=1)]
+...         y = z[:, -1]
+...         a = np.column_stack((z[:, 2:-1], np.ones(len(y))))
+...         X = sparse.hstack((a, indicators(z[:, 0]), indicators(z[:, 1])),
+...                           format="csr")
+...         Xt = X.T.tocsr()
+...         g = np.unique(z[:, 0], return_inverse=True)[1]
+...         G = int(g.max()) + 1
+...         estimate = fit_quantile(y, X, Xt, np.ones(len(y)))
+...         rng = np.random.default_rng(seed + h)
+...         draws = []
+...         # A failed primal/dual check stops the run, rather than silently
+...         # dropping a draw and constructing bands on selected samples.
+...         for j in range(reps):
+...             country_weights = np.bincount(rng.integers(G, size=G),
+...                                           minlength=G)
+...             draws.append(fit_quantile(y, X, Xt, country_weights[g]))
+...         lo90, hi90 = np.quantile(draws, [.05, .95])
+...         out.writerow([q, h, len(y), G, len(draws), estimate,
+...                       lo90, hi90])
+...         print(f"Q{q}, h={h}: {len(draws)}/{reps} checked draws.", flush=True)
+55
+79
+Q50, h=0: 199/199 checked draws.
+77
+Q50, h=1: 199/199 checked draws.
+77
+Q50, h=2: 199/199 checked draws.
+79
+Q50, h=3: 199/199 checked draws.
+77
+Q50, h=4: 199/199 checked draws.
+79
+Q50, h=5: 199/199 checked draws.
+>>> end
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+. **# 4. Export the estimates and publication-size plots
+. * Estimate is the slope per +1 in 100 times the change in ND-GAIN.
+. * Bands do not test equality across horizons or across quantiles.
+. import delimited using "`estimates'", clear asdouble
+(encoding automatically selected: ISO-8859-1)
+(8 vars, 6 obs)
+
+. isid horizon
+
+. gen int reps_requested = `reps'
+
+. export excel using "output/`stem'.xlsx", firstrow(variables) replace
+file output/Figure_06_EE_Raw_Bond_Yields_Q50.xlsx saved
+
+. local headline "Climate vulnerability and bond yields"
+
+. local units "Yield response (percentage points)"
+
+. local yticks "#7"
+
+. local detail "Raw annual yields, without transformation or winsorization."
+
+. 
+. * Use the RFS palette and line styles, with matched scales within outcomes.
+. local linecolor teal
+
+. local pattern solid
+
+. if `q' == 80 {
+.     local linecolor maroon
+.     local pattern longdash
+. }
+
+. twoway ///
+>     (rarea hi90 lo90 horizon, fcolor(`linecolor'%12) ///
+>         lcolor(`linecolor'%34) lwidth(vthin)) ///
+>     (line estimate horizon, lcolor(`linecolor') ///
+>         lpattern(`pattern') lwidth(medthick)), ///
+>     title("`headline'", size(medium)) ///
+>     subtitle("Conditional `q'th percentile", size(small)) ///
+>     xtitle("Years ahead", size(small)) ///
+>     ytitle("`units'", size(small)) ///
+>     xlabel(0(1)5, labsize(small)) ///
+>     ylabel(`yticks', angle(horizontal) format(%5.2f) ///
+>         labsize(small) grid glcolor(gs14) glwidth(vthin)) ///
+>     yline(0, lcolor(gs7) lpattern(shortdash) lwidth(thin)) ///
+>     legend(off) graphregion(color(white)) plotregion(color(white)) ///
+>     note("One-unit increase in annual vulnerability change. 90% pointwise country-bootstrap band." ///
+>         "`detail'", size(vsmall)) ///
+>     xsize(7) ysize(4.4) name(eeqlp, replace)
+
+. graph export "output/`stem'.pdf", name(eeqlp) replace
+file output/Figure_06_EE_Raw_Bond_Yields_Q50.pdf saved as PDF format
+
+. graph export "output/`stem'.png", name(eeqlp) width(2400) replace
+file output/Figure_06_EE_Raw_Bond_Yields_Q50.png saved as PNG format
+
+. 
+end of do-file
+
+. do "code/Figure_06_EE_Raw_Bond_Yields_Q80.do" ///
+>     "`root'" "`breps'" "`python_exec'"
+
+. **# Figure 06. EE specification with raw annual bond yields at the 80th percentile
+. * Saadaoui, Beirne, Park and Uddin (2026), Energy Economics 155, 109180.
+. * ReplicationEE_V2.do gives the published mean specification.
+. * The dynamic specification is unchanged; the outcome is in raw units.
+. version 17.0
+
+. args project_root breps python_exec
+
+. clear
+
+. set more off
+
+. set scheme s1color
+
+. capture graph set window fontface "Palatino Linotype"
+
+. 
+. 
+. **# 1. Settings and paths
+. local q 80
+
+. local y bonds3
+
+. local reps 199
+
+. local seed 76310
+
+. local hmax 5
+
+. local stem "Figure_06_EE_Raw_Bond_Yields_Q80"
+
+. if "`project_root'" != "" quietly cd "`project_root'"
+
+. local here = subinstr(c(pwd), char(92), "/", .)
+
+. if lower(substr("`here'", -5, 5)) == "/code" quietly cd ..
+
+. if "`breps'" != "" local reps = real("`breps'")
+
+. if missing(`reps') | `reps' < 25 | `reps' != floor(`reps') exit 198
+
+. capture mkdir "output"
+
+. 
+. * Stata detects Python. Optionally supply its absolute path as argument 3.
+. * This sets Python for the current Stata session, not permanently.
+. if "`python_exec'" != "" capture python set exec "`python_exec'"
+
+. capture python which scipy
+
+. if _rc {
+.     di as error "Set Python in Stata and install NumPy and SciPy."
+.     di as error "Use python query or see README.md."
+.     exit 499
+. }
+
+. 
+. **# 2. Journal data and exact baseline design
+. * The journal command uses levels, yl(1), sl(3), and 5 fixed leads.
+. * Use archived raw bonds3 in percent as both the future outcome and its lag.
+. * Dvul100 = 1 is a rise of 0.01 in the underlying ND-GAIN score.
+. use "data/emft-adb-new-v3.dta", clear
+
+. isid imfcode period
+
+. xtset imfcode period
+
+Panel variable: imfcode (strongly balanced)
+ Time variable: period, 1990 to 2022
+         Delta: 1 unit
+
+. gen vul100 = 100*vul
+(1,599 missing values generated)
+
+. gen Dvul100 = D.vul100
+(1,783 missing values generated)
+
+. merge 1:1 imfcode period using "data/emdat.dta", keep(1 3) nogen
+
+    Result                      Number of obs
+    -----------------------------------------
+    Not matched                           264
+        from master                       264  
+        from using                          0  
+
+    Matched                             6,303  
+    -----------------------------------------
+
+. xtset imfcode period
+
+Panel variable: imfcode (strongly balanced)
+ Time variable: period, 1990 to 2022
+         Delta: 1 unit
+
+. 
+. * Form leads and lags before sampling whole country histories.
+. gen lag_y = L.`y'
+(4,387 missing values generated)
+
+. local x lag_y
+
+. forvalues j = 1/3 {
+  2.     gen lag_shock`j' = L`j'.Dvul100
+  3.     local x `x' lag_shock`j'
+  4. }
+(1,783 missing values generated)
+(1,967 missing values generated)
+(2,151 missing values generated)
+
+. forvalues j = 1/5 {
+  2.     gen lead_shock`j' = F`j'.Dvul100
+  3.     local x `x' lead_shock`j'
+  4. }
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+
+. forvalues h = 0/`hmax' {
+  2.     gen lhs`h' = F`h'.`y'
+  3. }
+(4,387 missing values generated)
+(4,387 missing values generated)
+(4,387 missing values generated)
+(4,387 missing values generated)
+(4,424 missing values generated)
+(4,469 missing values generated)
+
+. keep imfcode period Dvul100 `x' lhs*
+
+. sort imfcode period
+
+. 
+. **# 3. Quantile LP using the HiGHS solver from Stata
+. * Solve the same check-loss regression with country and year indicators.
+. * Bootstrap whole countries: weights count each country's appearances.
+. * Both quantiles use the same country resamples at a given horizon.
+. * The 90% bands are pointwise, not tests of quantile differences.
+. tempfile estimates
+
+. python:
+----------------------------------------------- python (type end to exit) -------------------------------------------------------------------------------------------------------------------------------
+>>> import os
+>>> os.environ["OPENBLAS_NUM_THREADS"] = "1"
+>>> os.environ["OMP_NUM_THREADS"] = "1"
+>>> import csv
+>>> import warnings
+>>> import numpy as np
+>>> from scipy import sparse
+>>> from scipy.optimize import linprog, OptimizeWarning
+>>> from sfi import Data, Macro
+>>> 
+>>> q = int(Macro.getLocal("q"))
+>>> tau = q / 100
+>>> reps = int(Macro.getLocal("reps"))
+>>> hmax = int(Macro.getLocal("hmax"))
+>>> seed = int(Macro.getLocal("seed"))
+>>> x = Macro.getLocal("x").split()
+>>> columns = ["imfcode", "period", "Dvul100", *x]
+>>> columns += [f"lhs{h}" for h in range(hmax + 1)]
+>>> panel = np.asarray(Data.get(var=columns, missingval=np.nan), dtype=float)
+>>> k = len(x) + 3
+>>> 
+>>> def indicators(labels):
+...     # Drop one base indicator; add a common intercept below.
+...     levels, codes = np.unique(labels, return_inverse=True)
+...     mask = codes > 0
+...     return sparse.csr_matrix(
+...         (np.ones(mask.sum()), (np.flatnonzero(mask), codes[mask] - 1)),
+...         shape=(len(labels), len(levels) - 1),
+...     )
+... 
+>>> def fit_quantile(y, X, Xt, w):
+...     # Dual of weighted quantile regression: max y'v, X'v=(1-tau)X'w.
+...     # Recover the slopes from the equality-constraint multipliers.
+...     rhs = (1 - tau) * (Xt @ w)
+...     bounds = np.column_stack((np.zeros(len(w)), w))
+...     for method in ("highs-ipm", "highs-ds"):
+...         with warnings.catch_warnings():
+...             warnings.filterwarnings("ignore", category=OptimizeWarning)
+...             sol = linprog(-y, A_eq=Xt, b_eq=rhs, bounds=bounds,
+...                           method=method, options={"threads": 1})
+...         if not sol.success:
+...             continue
+...         beta = -sol.eqlin.marginals
+...         u = y - X @ beta
+...         loss = np.sum(w * np.maximum(tau * u, (tau - 1) * u))
+...         dual = -sol.fun - (1 - tau) * np.dot(w, y)
+...         if abs(loss - dual) <= 1e-6 * max(1.0, loss):
+...             return float(beta[0])
+...     raise RuntimeError("HiGHS could not verify the quantile fit.")
+... 
+>>> with open(Macro.getLocal("estimates"), "w", newline="") as f:
+...     out = csv.writer(f)
+...     out.writerow(["quantile", "horizon", "n", "countries", "draws",
+...                   "estimate", "lo90", "hi90"])
+...     for h in range(hmax + 1):
+...         # Complete cases at each horizon, not a balanced panel.
+...         cols = list(range(k)) + [k + h]
+...         z = panel[:, cols]
+...         z = z[np.isfinite(z).all(axis=1)]
+...         y = z[:, -1]
+...         a = np.column_stack((z[:, 2:-1], np.ones(len(y))))
+...         X = sparse.hstack((a, indicators(z[:, 0]), indicators(z[:, 1])),
+...                           format="csr")
+...         Xt = X.T.tocsr()
+...         g = np.unique(z[:, 0], return_inverse=True)[1]
+...         G = int(g.max()) + 1
+...         estimate = fit_quantile(y, X, Xt, np.ones(len(y)))
+...         rng = np.random.default_rng(seed + h)
+...         draws = []
+...         # A failed primal/dual check stops the run, rather than silently
+...         # dropping a draw and constructing bands on selected samples.
+...         for j in range(reps):
+...             country_weights = np.bincount(rng.integers(G, size=G),
+...                                           minlength=G)
+...             draws.append(fit_quantile(y, X, Xt, country_weights[g]))
+...         lo90, hi90 = np.quantile(draws, [.05, .95])
+...         out.writerow([q, h, len(y), G, len(draws), estimate,
+...                       lo90, hi90])
+...         print(f"Q{q}, h={h}: {len(draws)}/{reps} checked draws.", flush=True)
+55
+82
+Q80, h=0: 199/199 checked draws.
+78
+Q80, h=1: 199/199 checked draws.
+78
+Q80, h=2: 199/199 checked draws.
+79
+Q80, h=3: 199/199 checked draws.
+80
+Q80, h=4: 199/199 checked draws.
+77
+Q80, h=5: 199/199 checked draws.
+>>> end
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+. **# 4. Export the estimates and publication-size plots
+. * Estimate is the slope per +1 in 100 times the change in ND-GAIN.
+. * Bands do not test equality across horizons or across quantiles.
+. import delimited using "`estimates'", clear asdouble
+(encoding automatically selected: ISO-8859-1)
+(8 vars, 6 obs)
+
+. isid horizon
+
+. gen int reps_requested = `reps'
+
+. export excel using "output/`stem'.xlsx", firstrow(variables) replace
+file output/Figure_06_EE_Raw_Bond_Yields_Q80.xlsx saved
+
+. local headline "Climate vulnerability and bond yields"
+
+. local units "Yield response (percentage points)"
+
+. local yticks "#7"
+
+. local detail "Raw annual yields, without transformation or winsorization."
+
+. 
+. * Use the RFS palette and line styles, with matched scales within outcomes.
+. local linecolor navy
+
+. local pattern dash
+
+. if `q' == 80 {
+.     local linecolor maroon
+.     local pattern longdash
+. }
+
+. twoway ///
+>     (rarea hi90 lo90 horizon, fcolor(`linecolor'%12) ///
+>         lcolor(`linecolor'%34) lwidth(vthin)) ///
+>     (line estimate horizon, lcolor(`linecolor') ///
+>         lpattern(`pattern') lwidth(medthick)), ///
+>     title("`headline'", size(medium)) ///
+>     subtitle("Conditional `q'th percentile", size(small)) ///
+>     xtitle("Years ahead", size(small)) ///
+>     ytitle("`units'", size(small)) ///
+>     xlabel(0(1)5, labsize(small)) ///
+>     ylabel(`yticks', angle(horizontal) format(%5.2f) ///
+>         labsize(small) grid glcolor(gs14) glwidth(vthin)) ///
+>     yline(0, lcolor(gs7) lpattern(shortdash) lwidth(thin)) ///
+>     legend(off) graphregion(color(white)) plotregion(color(white)) ///
+>     note("One-unit increase in annual vulnerability change. 90% pointwise country-bootstrap band." ///
+>         "`detail'", size(vsmall)) ///
+>     xsize(7) ysize(4.4) name(eeqlp, replace)
+
+. graph export "output/`stem'.pdf", name(eeqlp) replace
+file output/Figure_06_EE_Raw_Bond_Yields_Q80.pdf saved as PDF format
+
+. graph export "output/`stem'.png", name(eeqlp) width(2400) replace
+file output/Figure_06_EE_Raw_Bond_Yields_Q80.png saved as PNG format
+
+. 
+end of do-file
+
+. do "code/Figure_08_EE_Sovereign_Ratings_Q20.do" ///
+>     "`root'" "`breps'" "`python_exec'"
+
+. **# Figure 08. Published EE baseline at the 20th percentile
+. * Saadaoui, Beirne, Park and Uddin (2026), Energy Economics 155, 109180.
+. * ReplicationEE_V2.do gives the published mean specification.
+. * This file changes the estimator to conditional quantile regression.
+. version 17.0
+
+. args project_root breps python_exec
+
+. clear
+
+. set more off
+
+. set scheme s1color
+
+. capture graph set window fontface "Palatino Linotype"
+
+. 
+. 
+. **# 1. Settings and paths
+. local q 20
+
+. local y sovrate
+
+. local reps 199
+
+. local seed 76310
+
+. local hmax 5
+
+. local stem "Figure_08_EE_Sovereign_Ratings_Q20"
+
+. if "`project_root'" != "" quietly cd "`project_root'"
+
+. local here = subinstr(c(pwd), char(92), "/", .)
+
+. if lower(substr("`here'", -5, 5)) == "/code" quietly cd ..
+
+. if "`breps'" != "" local reps = real("`breps'")
+
+. if missing(`reps') | `reps' < 25 | `reps' != floor(`reps') exit 198
+
+. capture mkdir "output"
+
+. 
+. * Stata detects Python. Optionally supply its absolute path as argument 3.
+. * This sets Python for the current Stata session, not permanently.
+. if "`python_exec'" != "" capture python set exec "`python_exec'"
+
+. capture python which scipy
+
+. if _rc {
+.     di as error "Set Python in Stata and install NumPy and SciPy."
+.     di as error "Use python query or see README.md."
+.     exit 499
+. }
+
+. 
+. **# 2. Journal data and exact baseline design
+. * The journal command uses levels, yl(1), sl(3), and 5 fixed leads.
+. * Match its unbalanced sample. No additional macro or crisis controls.
+. * Dvul100 = 1 is a rise of 0.01 in the underlying ND-GAIN score.
+. use "data/emft-adb-new-v3.dta", clear
+
+. isid imfcode period
+
+. xtset imfcode period
+
+Panel variable: imfcode (strongly balanced)
+ Time variable: period, 1990 to 2022
+         Delta: 1 unit
+
+. gen vul100 = 100*vul
+(1,599 missing values generated)
+
+. gen Dvul100 = D.vul100
+(1,783 missing values generated)
+
+. merge 1:1 imfcode period using "data/emdat.dta", keep(1 3) nogen
+
+    Result                      Number of obs
+    -----------------------------------------
+    Not matched                           264
+        from master                       264  
+        from using                          0  
+
+    Matched                             6,303  
+    -----------------------------------------
+
+. xtset imfcode period
+
+Panel variable: imfcode (strongly balanced)
+ Time variable: period, 1990 to 2022
+         Delta: 1 unit
+
+. 
+. * Form leads and lags before sampling whole country histories.
+. gen lag_y = L.`y'
+(3,145 missing values generated)
+
+. local x lag_y
+
+. forvalues j = 1/3 {
+  2.     gen lag_shock`j' = L`j'.Dvul100
+  3.     local x `x' lag_shock`j'
+  4. }
+(1,783 missing values generated)
+(1,967 missing values generated)
+(2,151 missing values generated)
+
+. forvalues j = 1/5 {
+  2.     gen lead_shock`j' = F`j'.Dvul100
+  3.     local x `x' lead_shock`j'
+  4. }
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+
+. forvalues h = 0/`hmax' {
+  2.     gen lhs`h' = F`h'.`y'
+  3. }
+(3,007 missing values generated)
+(3,042 missing values generated)
+(3,077 missing values generated)
+(3,116 missing values generated)
+(3,160 missing values generated)
+(3,211 missing values generated)
+
+. keep imfcode period Dvul100 `x' lhs*
+
+. sort imfcode period
+
+. 
+. **# 3. Quantile LP using the HiGHS solver from Stata
+. * Solve the same check-loss regression with country and year indicators.
+. * Bootstrap whole countries: weights count each country's appearances.
+. * Both quantiles use the same country resamples at a given horizon.
+. * The 90% bands are pointwise, not tests of quantile differences.
+. tempfile estimates
+
+. python:
+----------------------------------------------- python (type end to exit) -------------------------------------------------------------------------------------------------------------------------------
+>>> import os
+>>> os.environ["OPENBLAS_NUM_THREADS"] = "1"
+>>> os.environ["OMP_NUM_THREADS"] = "1"
+>>> import csv
+>>> import warnings
+>>> import numpy as np
+>>> from scipy import sparse
+>>> from scipy.optimize import linprog, OptimizeWarning
+>>> from sfi import Data, Macro
+>>> 
+>>> q = int(Macro.getLocal("q"))
+>>> tau = q / 100
+>>> reps = int(Macro.getLocal("reps"))
+>>> hmax = int(Macro.getLocal("hmax"))
+>>> seed = int(Macro.getLocal("seed"))
+>>> x = Macro.getLocal("x").split()
+>>> columns = ["imfcode", "period", "Dvul100", *x]
+>>> columns += [f"lhs{h}" for h in range(hmax + 1)]
+>>> panel = np.asarray(Data.get(var=columns, missingval=np.nan), dtype=float)
+>>> k = len(x) + 3
+>>> 
+>>> def indicators(labels):
+...     # Drop one base indicator; add a common intercept below.
+...     levels, codes = np.unique(labels, return_inverse=True)
+...     mask = codes > 0
+...     return sparse.csr_matrix(
+...         (np.ones(mask.sum()), (np.flatnonzero(mask), codes[mask] - 1)),
+...         shape=(len(labels), len(levels) - 1),
+...     )
+... 
+>>> def fit_quantile(y, X, Xt, w):
+...     # Dual of weighted quantile regression: max y'v, X'v=(1-tau)X'w.
+...     # Recover the slopes from the equality-constraint multipliers.
+...     rhs = (1 - tau) * (Xt @ w)
+...     bounds = np.column_stack((np.zeros(len(w)), w))
+...     for method in ("highs-ipm", "highs-ds"):
+...         with warnings.catch_warnings():
+...             warnings.filterwarnings("ignore", category=OptimizeWarning)
+...             sol = linprog(-y, A_eq=Xt, b_eq=rhs, bounds=bounds,
+...                           method=method, options={"threads": 1})
+...         if not sol.success:
+...             continue
+...         beta = -sol.eqlin.marginals
+...         u = y - X @ beta
+...         loss = np.sum(w * np.maximum(tau * u, (tau - 1) * u))
+...         dual = -sol.fun - (1 - tau) * np.dot(w, y)
+...         if abs(loss - dual) <= 1e-6 * max(1.0, loss):
+...             return float(beta[0])
+...     raise RuntimeError("HiGHS could not verify the quantile fit.")
+... 
+>>> with open(Macro.getLocal("estimates"), "w", newline="") as f:
+...     out = csv.writer(f)
+...     out.writerow(["quantile", "horizon", "n", "countries", "draws",
+...                   "estimate", "lo90", "hi90"])
+...     for h in range(hmax + 1):
+...         # Complete cases at each horizon, not a balanced panel.
+...         cols = list(range(k)) + [k + h]
+...         z = panel[:, cols]
+...         z = z[np.isfinite(z).all(axis=1)]
+...         y = z[:, -1]
+...         a = np.column_stack((z[:, 2:-1], np.ones(len(y))))
+...         X = sparse.hstack((a, indicators(z[:, 0]), indicators(z[:, 1])),
+...                           format="csr")
+...         Xt = X.T.tocsr()
+...         g = np.unique(z[:, 0], return_inverse=True)[1]
+...         G = int(g.max()) + 1
+...         estimate = fit_quantile(y, X, Xt, np.ones(len(y)))
+...         rng = np.random.default_rng(seed + h)
+...         draws = []
+...         # A failed primal/dual check stops the run, rather than silently
+...         # dropping a draw and constructing bands on selected samples.
+...         for j in range(reps):
+...             country_weights = np.bincount(rng.integers(G, size=G),
+...                                           minlength=G)
+...             draws.append(fit_quantile(y, X, Xt, country_weights[g]))
+...         lo90, hi90 = np.quantile(draws, [.05, .95])
+...         out.writerow([q, h, len(y), G, len(draws), estimate,
+...                       lo90, hi90])
+...         print(f"Q{q}, h={h}: {len(draws)}/{reps} checked draws.", flush=True)
+55
+83
+Q20, h=0: 199/199 checked draws.
+80
+Q20, h=1: 199/199 checked draws.
+82
+Q20, h=2: 199/199 checked draws.
+82
+Q20, h=3: 199/199 checked draws.
+80
+Q20, h=4: 199/199 checked draws.
+79
+Q20, h=5: 199/199 checked draws.
+>>> end
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+. **# 4. Export the estimates and publication-size plots
+. * Estimate is the slope per +1 in 100 times the change in ND-GAIN.
+. * Bands do not test equality across horizons or across quantiles.
+. import delimited using "`estimates'", clear asdouble
+(encoding automatically selected: ISO-8859-1)
+(8 vars, 6 obs)
+
+. isid horizon
+
+. gen int reps_requested = `reps'
+
+. export excel using "output/`stem'.xlsx", firstrow(variables) replace
+file output/Figure_08_EE_Sovereign_Ratings_Q20.xlsx saved
+
+. local headline "Climate vulnerability and sovereign ratings"
+
+. local units "Response (notches)"
+
+. local yticks "-.5(.1).2"
+
+. local detail ""
+
+. 
+. * Use the RFS palette and line styles, with matched scales within outcomes.
+. local linecolor navy
+
+. local pattern dash
+
+. if `q' == 80 {
+.     local linecolor maroon
+.     local pattern longdash
+. }
+
+. twoway ///
+>     (rarea hi90 lo90 horizon, fcolor(`linecolor'%12) ///
+>         lcolor(`linecolor'%34) lwidth(vthin)) ///
+>     (line estimate horizon, lcolor(`linecolor') ///
+>         lpattern(`pattern') lwidth(medthick)), ///
+>     title("`headline'", size(medium)) ///
+>     subtitle("Conditional `q'th percentile", size(small)) ///
+>     xtitle("Years ahead", size(small)) ///
+>     ytitle("`units'", size(small)) ///
+>     xlabel(0(1)5, labsize(small)) ///
+>     ylabel(`yticks', angle(horizontal) format(%5.2f) ///
+>         labsize(small) grid glcolor(gs14) glwidth(vthin)) ///
+>     yline(0, lcolor(gs7) lpattern(shortdash) lwidth(thin)) ///
+>     legend(off) graphregion(color(white)) plotregion(color(white)) ///
+>     note("One-unit increase in annual vulnerability change. 90% pointwise country-bootstrap band." ///
+>         "`detail'", size(vsmall)) ///
+>     xsize(7) ysize(4.4) name(eeqlp, replace)
+
+. graph export "output/`stem'.pdf", name(eeqlp) replace
+file output/Figure_08_EE_Sovereign_Ratings_Q20.pdf saved as PDF format
+
+. graph export "output/`stem'.png", name(eeqlp) width(2400) replace
+file output/Figure_08_EE_Sovereign_Ratings_Q20.png saved as PNG format
+
+. 
+end of do-file
+
+. do "code/Figure_08_EE_Sovereign_Ratings_Q50.do" ///
+>     "`root'" "`breps'" "`python_exec'"
+
+. **# Figure 08. Published EE baseline at the 50th percentile
+. * Saadaoui, Beirne, Park and Uddin (2026), Energy Economics 155, 109180.
+. * ReplicationEE_V2.do gives the published mean specification.
+. * This file changes the estimator to conditional quantile regression.
+. version 17.0
+
+. args project_root breps python_exec
+
+. clear
+
+. set more off
+
+. set scheme s1color
+
+. capture graph set window fontface "Palatino Linotype"
+
+. 
+. 
+. **# 1. Settings and paths
+. local q 50
+
+. local y sovrate
+
+. local reps 199
+
+. local seed 76310
+
+. local hmax 5
+
+. local stem "Figure_08_EE_Sovereign_Ratings_Q50"
+
+. if "`project_root'" != "" quietly cd "`project_root'"
+
+. local here = subinstr(c(pwd), char(92), "/", .)
+
+. if lower(substr("`here'", -5, 5)) == "/code" quietly cd ..
+
+. if "`breps'" != "" local reps = real("`breps'")
+
+. if missing(`reps') | `reps' < 25 | `reps' != floor(`reps') exit 198
+
+. capture mkdir "output"
+
+. 
+. * Stata detects Python. Optionally supply its absolute path as argument 3.
+. * This sets Python for the current Stata session, not permanently.
+. if "`python_exec'" != "" capture python set exec "`python_exec'"
+
+. capture python which scipy
+
+. if _rc {
+.     di as error "Set Python in Stata and install NumPy and SciPy."
+.     di as error "Use python query or see README.md."
+.     exit 499
+. }
+
+. 
+. **# 2. Journal data and exact baseline design
+. * The journal command uses levels, yl(1), sl(3), and 5 fixed leads.
+. * Match its unbalanced sample. No additional macro or crisis controls.
+. * Dvul100 = 1 is a rise of 0.01 in the underlying ND-GAIN score.
+. use "data/emft-adb-new-v3.dta", clear
+
+. isid imfcode period
+
+. xtset imfcode period
+
+Panel variable: imfcode (strongly balanced)
+ Time variable: period, 1990 to 2022
+         Delta: 1 unit
+
+. gen vul100 = 100*vul
+(1,599 missing values generated)
+
+. gen Dvul100 = D.vul100
+(1,783 missing values generated)
+
+. merge 1:1 imfcode period using "data/emdat.dta", keep(1 3) nogen
+
+    Result                      Number of obs
+    -----------------------------------------
+    Not matched                           264
+        from master                       264  
+        from using                          0  
+
+    Matched                             6,303  
+    -----------------------------------------
+
+. xtset imfcode period
+
+Panel variable: imfcode (strongly balanced)
+ Time variable: period, 1990 to 2022
+         Delta: 1 unit
+
+. 
+. * Form leads and lags before sampling whole country histories.
+. gen lag_y = L.`y'
+(3,145 missing values generated)
+
+. local x lag_y
+
+. forvalues j = 1/3 {
+  2.     gen lag_shock`j' = L`j'.Dvul100
+  3.     local x `x' lag_shock`j'
+  4. }
+(1,783 missing values generated)
+(1,967 missing values generated)
+(2,151 missing values generated)
+
+. forvalues j = 1/5 {
+  2.     gen lead_shock`j' = F`j'.Dvul100
+  3.     local x `x' lead_shock`j'
+  4. }
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+
+. forvalues h = 0/`hmax' {
+  2.     gen lhs`h' = F`h'.`y'
+  3. }
+(3,007 missing values generated)
+(3,042 missing values generated)
+(3,077 missing values generated)
+(3,116 missing values generated)
+(3,160 missing values generated)
+(3,211 missing values generated)
+
+. keep imfcode period Dvul100 `x' lhs*
+
+. sort imfcode period
+
+. 
+. **# 3. Quantile LP using the HiGHS solver from Stata
+. * Solve the same check-loss regression with country and year indicators.
+. * Bootstrap whole countries: weights count each country's appearances.
+. * The same seed gives matched country resamples across quantiles.
+. * The 90% bands are pointwise, not tests of quantile differences.
+. tempfile estimates
+
+. python:
+----------------------------------------------- python (type end to exit) -------------------------------------------------------------------------------------------------------------------------------
+>>> import os
+>>> os.environ["OPENBLAS_NUM_THREADS"] = "1"
+>>> os.environ["OMP_NUM_THREADS"] = "1"
+>>> import csv
+>>> import warnings
+>>> import numpy as np
+>>> from scipy import sparse
+>>> from scipy.optimize import linprog, OptimizeWarning
+>>> from sfi import Data, Macro
+>>> 
+>>> q = int(Macro.getLocal("q"))
+>>> tau = q / 100
+>>> reps = int(Macro.getLocal("reps"))
+>>> hmax = int(Macro.getLocal("hmax"))
+>>> seed = int(Macro.getLocal("seed"))
+>>> x = Macro.getLocal("x").split()
+>>> columns = ["imfcode", "period", "Dvul100", *x]
+>>> columns += [f"lhs{h}" for h in range(hmax + 1)]
+>>> panel = np.asarray(Data.get(var=columns, missingval=np.nan), dtype=float)
+>>> k = len(x) + 3
+>>> 
+>>> def indicators(labels):
+...     # Drop one base indicator; add a common intercept below.
+...     levels, codes = np.unique(labels, return_inverse=True)
+...     mask = codes > 0
+...     return sparse.csr_matrix(
+...         (np.ones(mask.sum()), (np.flatnonzero(mask), codes[mask] - 1)),
+...         shape=(len(labels), len(levels) - 1),
+...     )
+... 
+>>> def fit_quantile(y, X, Xt, w):
+...     # Dual of weighted quantile regression: max y'v, X'v=(1-tau)X'w.
+...     # Recover the slopes from the equality-constraint multipliers.
+...     rhs = (1 - tau) * (Xt @ w)
+...     bounds = np.column_stack((np.zeros(len(w)), w))
+...     for method in ("highs-ipm", "highs-ds"):
+...         with warnings.catch_warnings():
+...             warnings.filterwarnings("ignore", category=OptimizeWarning)
+...             sol = linprog(-y, A_eq=Xt, b_eq=rhs, bounds=bounds,
+...                           method=method, options={"threads": 1})
+...         if not sol.success:
+...             continue
+...         beta = -sol.eqlin.marginals
+...         u = y - X @ beta
+...         loss = np.sum(w * np.maximum(tau * u, (tau - 1) * u))
+...         dual = -sol.fun - (1 - tau) * np.dot(w, y)
+...         if abs(loss - dual) <= 1e-6 * max(1.0, loss):
+...             return float(beta[0])
+...     raise RuntimeError("HiGHS could not verify the quantile fit.")
+... 
+>>> with open(Macro.getLocal("estimates"), "w", newline="") as f:
+...     out = csv.writer(f)
+...     out.writerow(["quantile", "horizon", "n", "countries", "draws",
+...                   "estimate", "lo90", "hi90"])
+...     for h in range(hmax + 1):
+...         # Complete cases at each horizon, not a balanced panel.
+...         cols = list(range(k)) + [k + h]
+...         z = panel[:, cols]
+...         z = z[np.isfinite(z).all(axis=1)]
+...         y = z[:, -1]
+...         a = np.column_stack((z[:, 2:-1], np.ones(len(y))))
+...         X = sparse.hstack((a, indicators(z[:, 0]), indicators(z[:, 1])),
+...                           format="csr")
+...         Xt = X.T.tocsr()
+...         g = np.unique(z[:, 0], return_inverse=True)[1]
+...         G = int(g.max()) + 1
+...         estimate = fit_quantile(y, X, Xt, np.ones(len(y)))
+...         rng = np.random.default_rng(seed + h)
+...         draws = []
+...         # A failed primal/dual check stops the run, rather than silently
+...         # dropping a draw and constructing bands on selected samples.
+...         for j in range(reps):
+...             country_weights = np.bincount(rng.integers(G, size=G),
+...                                           minlength=G)
+...             draws.append(fit_quantile(y, X, Xt, country_weights[g]))
+...         lo90, hi90 = np.quantile(draws, [.05, .95])
+...         out.writerow([q, h, len(y), G, len(draws), estimate,
+...                       lo90, hi90])
+...         print(f"Q{q}, h={h}: {len(draws)}/{reps} checked draws.", flush=True)
+55
+84
+Q50, h=0: 199/199 checked draws.
+84
+Q50, h=1: 199/199 checked draws.
+81
+Q50, h=2: 199/199 checked draws.
+82
+Q50, h=3: 199/199 checked draws.
+83
+Q50, h=4: 199/199 checked draws.
+84
+Q50, h=5: 199/199 checked draws.
+>>> end
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+. **# 4. Export the estimates and publication-size plots
+. * Estimate is the slope per +1 in 100 times the change in ND-GAIN.
+. * Bands do not test equality across horizons or across quantiles.
+. import delimited using "`estimates'", clear asdouble
+(encoding automatically selected: ISO-8859-1)
+(8 vars, 6 obs)
+
+. isid horizon
+
+. gen int reps_requested = `reps'
+
+. export excel using "output/`stem'.xlsx", firstrow(variables) replace
+file output/Figure_08_EE_Sovereign_Ratings_Q50.xlsx saved
+
+. local headline "Climate vulnerability and sovereign ratings"
+
+. local units "Response (notches)"
+
+. local yticks "-.5(.1).2"
+
+. local detail ""
+
+. 
+. * Use the RFS palette and line styles, with matched scales within outcomes.
+. local linecolor teal
+
+. local pattern solid
+
+. if `q' == 80 {
+.     local linecolor maroon
+.     local pattern longdash
+. }
+
+. twoway ///
+>     (rarea hi90 lo90 horizon, fcolor(`linecolor'%12) ///
+>         lcolor(`linecolor'%34) lwidth(vthin)) ///
+>     (line estimate horizon, lcolor(`linecolor') ///
+>         lpattern(`pattern') lwidth(medthick)), ///
+>     title("`headline'", size(medium)) ///
+>     subtitle("Conditional `q'th percentile", size(small)) ///
+>     xtitle("Years ahead", size(small)) ///
+>     ytitle("`units'", size(small)) ///
+>     xlabel(0(1)5, labsize(small)) ///
+>     ylabel(`yticks', angle(horizontal) format(%5.2f) ///
+>         labsize(small) grid glcolor(gs14) glwidth(vthin)) ///
+>     yline(0, lcolor(gs7) lpattern(shortdash) lwidth(thin)) ///
+>     legend(off) graphregion(color(white)) plotregion(color(white)) ///
+>     note("One-unit increase in annual vulnerability change. 90% pointwise country-bootstrap band." ///
+>         "`detail'", size(vsmall)) ///
+>     xsize(7) ysize(4.4) name(eeqlp, replace)
+
+. graph export "output/`stem'.pdf", name(eeqlp) replace
+file output/Figure_08_EE_Sovereign_Ratings_Q50.pdf saved as PDF format
+
+. graph export "output/`stem'.png", name(eeqlp) width(2400) replace
+file output/Figure_08_EE_Sovereign_Ratings_Q50.png saved as PNG format
+
+. 
+end of do-file
+
+. do "code/Figure_08_EE_Sovereign_Ratings_Q80.do" ///
+>     "`root'" "`breps'" "`python_exec'"
+
+. **# Figure 08. Published EE baseline at the 80th percentile
+. * Saadaoui, Beirne, Park and Uddin (2026), Energy Economics 155, 109180.
+. * ReplicationEE_V2.do gives the published mean specification.
+. * This file changes the estimator to conditional quantile regression.
+. version 17.0
+
+. args project_root breps python_exec
+
+. clear
+
+. set more off
+
+. set scheme s1color
+
+. capture graph set window fontface "Palatino Linotype"
+
+. 
+. 
+. **# 1. Settings and paths
+. local q 80
+
+. local y sovrate
+
+. local reps 199
+
+. local seed 76310
+
+. local hmax 5
+
+. local stem "Figure_08_EE_Sovereign_Ratings_Q80"
+
+. if "`project_root'" != "" quietly cd "`project_root'"
+
+. local here = subinstr(c(pwd), char(92), "/", .)
+
+. if lower(substr("`here'", -5, 5)) == "/code" quietly cd ..
+
+. if "`breps'" != "" local reps = real("`breps'")
+
+. if missing(`reps') | `reps' < 25 | `reps' != floor(`reps') exit 198
+
+. capture mkdir "output"
+
+. 
+. * Stata detects Python. Optionally supply its absolute path as argument 3.
+. * This sets Python for the current Stata session, not permanently.
+. if "`python_exec'" != "" capture python set exec "`python_exec'"
+
+. capture python which scipy
+
+. if _rc {
+.     di as error "Set Python in Stata and install NumPy and SciPy."
+.     di as error "Use python query or see README.md."
+.     exit 499
+. }
+
+. 
+. **# 2. Journal data and exact baseline design
+. * The journal command uses levels, yl(1), sl(3), and 5 fixed leads.
+. * Match its unbalanced sample. No additional macro or crisis controls.
+. * Dvul100 = 1 is a rise of 0.01 in the underlying ND-GAIN score.
+. use "data/emft-adb-new-v3.dta", clear
+
+. isid imfcode period
+
+. xtset imfcode period
+
+Panel variable: imfcode (strongly balanced)
+ Time variable: period, 1990 to 2022
+         Delta: 1 unit
+
+. gen vul100 = 100*vul
+(1,599 missing values generated)
+
+. gen Dvul100 = D.vul100
+(1,783 missing values generated)
+
+. merge 1:1 imfcode period using "data/emdat.dta", keep(1 3) nogen
+
+    Result                      Number of obs
+    -----------------------------------------
+    Not matched                           264
+        from master                       264  
+        from using                          0  
+
+    Matched                             6,303  
+    -----------------------------------------
+
+. xtset imfcode period
+
+Panel variable: imfcode (strongly balanced)
+ Time variable: period, 1990 to 2022
+         Delta: 1 unit
+
+. 
+. * Form leads and lags before sampling whole country histories.
+. gen lag_y = L.`y'
+(3,145 missing values generated)
+
+. local x lag_y
+
+. forvalues j = 1/3 {
+  2.     gen lag_shock`j' = L`j'.Dvul100
+  3.     local x `x' lag_shock`j'
+  4. }
+(1,783 missing values generated)
+(1,967 missing values generated)
+(2,151 missing values generated)
+
+. forvalues j = 1/5 {
+  2.     gen lead_shock`j' = F`j'.Dvul100
+  3.     local x `x' lead_shock`j'
+  4. }
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+(1,783 missing values generated)
+
+. forvalues h = 0/`hmax' {
+  2.     gen lhs`h' = F`h'.`y'
+  3. }
+(3,007 missing values generated)
+(3,042 missing values generated)
+(3,077 missing values generated)
+(3,116 missing values generated)
+(3,160 missing values generated)
+(3,211 missing values generated)
+
+. keep imfcode period Dvul100 `x' lhs*
+
+. sort imfcode period
+
+. 
+. **# 3. Quantile LP using the HiGHS solver from Stata
+. * Solve the same check-loss regression with country and year indicators.
+. * Bootstrap whole countries: weights count each country's appearances.
+. * Both quantiles use the same country resamples at a given horizon.
+. * The 90% bands are pointwise, not tests of quantile differences.
+. tempfile estimates
+
+. python:
+----------------------------------------------- python (type end to exit) -------------------------------------------------------------------------------------------------------------------------------
+>>> import os
+>>> os.environ["OPENBLAS_NUM_THREADS"] = "1"
+>>> os.environ["OMP_NUM_THREADS"] = "1"
+>>> import csv
+>>> import warnings
+>>> import numpy as np
+>>> from scipy import sparse
+>>> from scipy.optimize import linprog, OptimizeWarning
+>>> from sfi import Data, Macro
+>>> 
+>>> q = int(Macro.getLocal("q"))
+>>> tau = q / 100
+>>> reps = int(Macro.getLocal("reps"))
+>>> hmax = int(Macro.getLocal("hmax"))
+>>> seed = int(Macro.getLocal("seed"))
+>>> x = Macro.getLocal("x").split()
+>>> columns = ["imfcode", "period", "Dvul100", *x]
+>>> columns += [f"lhs{h}" for h in range(hmax + 1)]
+>>> panel = np.asarray(Data.get(var=columns, missingval=np.nan), dtype=float)
+>>> k = len(x) + 3
+>>> 
+>>> def indicators(labels):
+...     # Drop one base indicator; add a common intercept below.
+...     levels, codes = np.unique(labels, return_inverse=True)
+...     mask = codes > 0
+...     return sparse.csr_matrix(
+...         (np.ones(mask.sum()), (np.flatnonzero(mask), codes[mask] - 1)),
+...         shape=(len(labels), len(levels) - 1),
+...     )
+... 
+>>> def fit_quantile(y, X, Xt, w):
+...     # Dual of weighted quantile regression: max y'v, X'v=(1-tau)X'w.
+...     # Recover the slopes from the equality-constraint multipliers.
+...     rhs = (1 - tau) * (Xt @ w)
+...     bounds = np.column_stack((np.zeros(len(w)), w))
+...     for method in ("highs-ipm", "highs-ds"):
+...         with warnings.catch_warnings():
+...             warnings.filterwarnings("ignore", category=OptimizeWarning)
+...             sol = linprog(-y, A_eq=Xt, b_eq=rhs, bounds=bounds,
+...                           method=method, options={"threads": 1})
+...         if not sol.success:
+...             continue
+...         beta = -sol.eqlin.marginals
+...         u = y - X @ beta
+...         loss = np.sum(w * np.maximum(tau * u, (tau - 1) * u))
+...         dual = -sol.fun - (1 - tau) * np.dot(w, y)
+...         if abs(loss - dual) <= 1e-6 * max(1.0, loss):
+...             return float(beta[0])
+...     raise RuntimeError("HiGHS could not verify the quantile fit.")
+... 
+>>> with open(Macro.getLocal("estimates"), "w", newline="") as f:
+...     out = csv.writer(f)
+...     out.writerow(["quantile", "horizon", "n", "countries", "draws",
+...                   "estimate", "lo90", "hi90"])
+...     for h in range(hmax + 1):
+...         # Complete cases at each horizon, not a balanced panel.
+...         cols = list(range(k)) + [k + h]
+...         z = panel[:, cols]
+...         z = z[np.isfinite(z).all(axis=1)]
+...         y = z[:, -1]
+...         a = np.column_stack((z[:, 2:-1], np.ones(len(y))))
+...         X = sparse.hstack((a, indicators(z[:, 0]), indicators(z[:, 1])),
+...                           format="csr")
+...         Xt = X.T.tocsr()
+...         g = np.unique(z[:, 0], return_inverse=True)[1]
+...         G = int(g.max()) + 1
+...         estimate = fit_quantile(y, X, Xt, np.ones(len(y)))
+...         rng = np.random.default_rng(seed + h)
+...         draws = []
+...         # A failed primal/dual check stops the run, rather than silently
+...         # dropping a draw and constructing bands on selected samples.
+...         for j in range(reps):
+...             country_weights = np.bincount(rng.integers(G, size=G),
+...                                           minlength=G)
+...             draws.append(fit_quantile(y, X, Xt, country_weights[g]))
+...         lo90, hi90 = np.quantile(draws, [.05, .95])
+...         out.writerow([q, h, len(y), G, len(draws), estimate,
+...                       lo90, hi90])
+...         print(f"Q{q}, h={h}: {len(draws)}/{reps} checked draws.", flush=True)
+55
+82
+Q80, h=0: 199/199 checked draws.
+81
+Q80, h=1: 199/199 checked draws.
+82
+Q80, h=2: 199/199 checked draws.
+81
+Q80, h=3: 199/199 checked draws.
+81
+Q80, h=4: 199/199 checked draws.
+82
+Q80, h=5: 199/199 checked draws.
+>>> end
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+. **# 4. Export the estimates and publication-size plots
+. * Estimate is the slope per +1 in 100 times the change in ND-GAIN.
+. * Bands do not test equality across horizons or across quantiles.
+. import delimited using "`estimates'", clear asdouble
+(encoding automatically selected: ISO-8859-1)
+(8 vars, 6 obs)
+
+. isid horizon
+
+. gen int reps_requested = `reps'
+
+. export excel using "output/`stem'.xlsx", firstrow(variables) replace
+file output/Figure_08_EE_Sovereign_Ratings_Q80.xlsx saved
+
+. local headline "Climate vulnerability and sovereign ratings"
+
+. local units "Response (notches)"
+
+. local yticks "-.5(.1).2"
+
+. local detail ""
+
+. 
+. * Use the RFS palette and line styles, with matched scales within outcomes.
+. local linecolor navy
+
+. local pattern dash
+
+. if `q' == 80 {
+.     local linecolor maroon
+.     local pattern longdash
+. }
+
+. twoway ///
+>     (rarea hi90 lo90 horizon, fcolor(`linecolor'%12) ///
+>         lcolor(`linecolor'%34) lwidth(vthin)) ///
+>     (line estimate horizon, lcolor(`linecolor') ///
+>         lpattern(`pattern') lwidth(medthick)), ///
+>     title("`headline'", size(medium)) ///
+>     subtitle("Conditional `q'th percentile", size(small)) ///
+>     xtitle("Years ahead", size(small)) ///
+>     ytitle("`units'", size(small)) ///
+>     xlabel(0(1)5, labsize(small)) ///
+>     ylabel(`yticks', angle(horizontal) format(%5.2f) ///
+>         labsize(small) grid glcolor(gs14) glwidth(vthin)) ///
+>     yline(0, lcolor(gs7) lpattern(shortdash) lwidth(thin)) ///
+>     legend(off) graphregion(color(white)) plotregion(color(white)) ///
+>     note("One-unit increase in annual vulnerability change. 90% pointwise country-bootstrap band." ///
+>         "`detail'", size(vsmall)) ///
+>     xsize(7) ysize(4.4) name(eeqlp, replace)
+
+. graph export "output/`stem'.pdf", name(eeqlp) replace
+file output/Figure_08_EE_Sovereign_Ratings_Q80.pdf saved as PDF format
+
+. graph export "output/`stem'.png", name(eeqlp) width(2400) replace
+file output/Figure_08_EE_Sovereign_Ratings_Q80.png saved as PNG format
+
+. 
+end of do-file
+
+. 
+. **# 2. Build the comparison figures without re-estimating
+. * These two files contain all plotting commands for the comparisons.
+. * "reuse" tells them to read the workbooks produced above in this run.
+. * Opening either comparison directly (no "reuse") re-estimates its inputs.
+. do "code/Figure_06_EE_Raw_Bond_Yields_Comparison.do" ///
+>     "`root'" "`breps'" "`python_exec'" "reuse"
+
+. **# Figure 06 comparison. Raw yields at Q20, Q50 and Q80
+. version 17.0
+
+. args project_root breps python_exec mode
+
+. if "`project_root'" != "" quietly cd "`project_root'"
+
+. local here = subinstr(c(pwd), char(92), "/", .)
+
+. if lower(substr("`here'", -5, 5)) == "/code" quietly cd ..
+
+. local root "`c(pwd)'"
+
+. 
+. **# 1. Estimate from source data when running this file on its own
+. * The master alone passes reuse, after producing fresh workbooks.
+. * Without reuse, rerun the inputs even if old workbooks are present.
+. if "`mode'" != "reuse" {
+.     foreach q in 20 50 80 {
+  2.         do "code/Figure_06_EE_Raw_Bond_Yields_Q`q'.do" ///
+>             "`root'" "`breps'" "`python_exec'"
+  3.     }
+. }
+
+. clear
+
+. set more off
+
+. set scheme s1color
+
+. capture graph set window fontface "Palatino Linotype"
+
+. 
+. **# 2. Read the workbooks and export the comparison
+. tempfile q20 q2050
+
+. import excel "output/Figure_06_EE_Raw_Bond_Yields_Q20.xlsx", firstrow clear
+(9 vars, 6 obs)
+
+. quietly save "`q20'"
+
+. import excel "output/Figure_06_EE_Raw_Bond_Yields_Q50.xlsx", firstrow clear
+(9 vars, 6 obs)
+
+. append using "`q20'"
+
+. quietly save "`q2050'"
+
+. import excel "output/Figure_06_EE_Raw_Bond_Yields_Q80.xlsx", firstrow clear
+(9 vars, 6 obs)
+
+. append using "`q2050'"
+
+. isid quantile horizon, sort
+(data now sorted by quantile horizon)
+
+. assert _N == 18 & draws == reps_requested
+
+. label define panel 20 "20th percentile" 50 "Median" 80 "80th percentile"
+
+. label values quantile panel
+
+. 
+. * Use the same vertical scale for all three quantiles.
+. twoway ///
+>     (rarea hi90 lo90 horizon if quantile==20, ///
+>         fcolor(navy%12) lcolor(navy%34) lwidth(vthin)) ///
+>     (rarea hi90 lo90 horizon if quantile==50, ///
+>         fcolor(teal%12) lcolor(teal%34) lwidth(vthin)) ///
+>     (rarea hi90 lo90 horizon if quantile==80, ///
+>         fcolor(maroon%12) lcolor(maroon%34) lwidth(vthin)) ///
+>     (line estimate horizon if quantile==20, ///
+>         lcolor(navy) lpattern(dash) lwidth(medthick)) ///
+>     (line estimate horizon if quantile==50, ///
+>         lcolor(teal) lpattern(solid) lwidth(medthick)) ///
+>     (line estimate horizon if quantile==80, ///
+>         lcolor(maroon) lpattern(longdash) lwidth(medthick)), ///
+>     by(quantile, cols(3) legend(off) graphregion(color(white)) ///
+>         title("Climate vulnerability and bond yields", size(medium)) ///
+>         subtitle("Raw annual yields, with no transformation or winsorization", ///
+>                  size(small)) ///
+>         note("One-unit increase in annual vulnerability change. 90% pointwise country-bootstrap bands.", ///
+>              size(vsmall))) ///
+>     subtitle(, fcolor(white) lcolor(white) size(small)) ///
+>     ytitle("Yield response (percentage points)", size(small)) ///
+>     xtitle("Years ahead", size(small)) ///
+>     xlabel(0(1)5, labsize(small)) ///
+>     ylabel(#6, format(%5.2f) angle(horizontal) labsize(small) ///
+>         grid glcolor(gs14) glwidth(vthin)) ///
+>     yline(0, lcolor(gs7) lpattern(shortdash) lwidth(thin)) ///
+>     graphregion(color(white)) plotregion(color(white)) ///
+>     xsize(10) ysize(4.4)
+
+. graph export "output/EE_Raw_Bond_Yields_Q20_Q50_Q80.pdf", replace
+file output/EE_Raw_Bond_Yields_Q20_Q50_Q80.pdf saved as PDF format
+
+. graph export "output/EE_Raw_Bond_Yields_Q20_Q50_Q80.png", ///
+>     width(3000) replace
+file output/EE_Raw_Bond_Yields_Q20_Q50_Q80.png saved as PNG format
+
+. 
+. 
+end of do-file
+
+. do "code/Figure_08_EE_Sovereign_Ratings_Comparison.do" ///
+>     "`root'" "`breps'" "`python_exec'" "reuse"
+
+. **# Figure 08 comparison. Sovereign ratings at Q20 and Q80
+. version 17.0
+
+. args project_root breps python_exec mode
+
+. if "`project_root'" != "" quietly cd "`project_root'"
+
+. local here = subinstr(c(pwd), char(92), "/", .)
+
+. if lower(substr("`here'", -5, 5)) == "/code" quietly cd ..
+
+. local root "`c(pwd)'"
+
+. 
+. **# 1. Estimate from source data when running this file on its own
+. * The master alone passes reuse, after producing fresh workbooks.
+. * Without reuse, rerun the inputs even if old workbooks are present.
+. if "`mode'" != "reuse" {
+.     foreach q in 20 80 {
+  2.         do "code/Figure_08_EE_Sovereign_Ratings_Q`q'.do" ///
+>             "`root'" "`breps'" "`python_exec'"
+  3.     }
+. }
+
+. clear
+
+. set more off
+
+. set scheme s1color
+
+. capture graph set window fontface "Palatino Linotype"
+
+. 
+. **# 2. Read the workbooks and export the comparison
+. tempfile q20
+
+. import excel "output/Figure_08_EE_Sovereign_Ratings_Q20.xlsx", firstrow clear
+(9 vars, 6 obs)
+
+. quietly save "`q20'"
+
+. import excel "output/Figure_08_EE_Sovereign_Ratings_Q80.xlsx", firstrow clear
+(9 vars, 6 obs)
+
+. append using "`q20'"
+
+. sort quantile horizon
+
+. label define tails 20 "Conditional 20th percentile" ///
+>                    80 "Conditional 80th percentile", replace
+
+. label values quantile tails
+
+. local headline "Climate vulnerability and sovereign ratings"
+
+. local units "Response (notches)"
+
+. local detail ""
+
+. local yticks "-.5(.1).2"
+
+. twoway ///
+>     (rarea hi90 lo90 horizon if quantile==20, ///
+>         fcolor(navy%12) lcolor(navy%34) lwidth(vthin)) ///
+>     (rarea hi90 lo90 horizon if quantile==80, ///
+>         fcolor(maroon%12) lcolor(maroon%34) lwidth(vthin)) ///
+>     (line estimate horizon if quantile==20, ///
+>         lcolor(navy) lpattern(dash) lwidth(medthick)) ///
+>     (line estimate horizon if quantile==80, ///
+>         lcolor(maroon) lpattern(longdash) lwidth(medthick)), ///
+>     by(quantile, iyaxes legend(off) graphregion(color(white)) ///
+>         title("`headline'", size(medium)) ///
+>         subtitle("One-unit increase in annual vulnerability change", ///
+>                  size(small)) ///
+>         note("90% pointwise country-bootstrap bands. `detail'", ///
+>              size(vsmall))) ///
+>     subtitle(, fcolor(white) lcolor(white) size(small)) ///
+>     ytitle("`units'", size(small)) xtitle("Years ahead", size(small)) ///
+>     xlabel(0(1)5, labsize(small)) ///
+>     ylabel(`yticks', format(%5.2f) angle(horizontal) labsize(small) ///
+>         grid glcolor(gs14) glwidth(vthin)) ///
+>     yline(0, lcolor(gs7) lpattern(shortdash) lwidth(thin)) ///
+>     graphregion(color(white)) plotregion(color(white)) ///
+>     xsize(8) ysize(4.3)
+
+. graph export "output/Figure_08_EE_Sovereign_Ratings_Q20_Q80.pdf", replace
+file output/Figure_08_EE_Sovereign_Ratings_Q20_Q80.pdf saved as PDF format
+
+. graph export "output/Figure_08_EE_Sovereign_Ratings_Q20_Q80.png", ///
+>     width(2400) replace
+file output/Figure_08_EE_Sovereign_Ratings_Q20_Q80.png saved as PNG format
+
+. 
+end of do-file
+
+. 
+. **# 3. RFS journal-vintage application (separate resampling design)
+. do "code/Figure_A04_RFS_Q20.do" "data/data.dta" "`python_exec'"
+
+. version 17.0
+
+. args source python_exec
+
+. clear all
+
+. set more off
+
+. set scheme s1color
+
+. capture graph set window fontface "Palatino Linotype"
+
+. 
+. * Run from the archive root or the code directory.
+. local here = subinstr(c(pwd), char(92), "/", .)
+
+. if lower(substr("`here'", -5, 5)) == "/code" quietly cd ..
+
+. capture mkdir "output"
+
+. 
+. * Stata detects Python. Optionally supply its absolute path as argument 3.
+. * This sets Python for the current Stata session, not permanently.
+. if "`python_exec'" != "" capture python set exec "`python_exec'"
+
+. capture python which scipy
+
+. if _rc {
+.     di as error "Set Python in Stata and install NumPy and SciPy."
+.     di as error "Use python query or see README.md."
+.     exit 499
+. }
+
+. 
+. 
+. 
+. **# 1. User settings and inputs
+. * This is the released journal-vintage application (Appendix Figure A.4).
+. * The older working-paper Figure 6 uses a different, unverified input vintage.
+. * For other panels: name numeric ID/time fields and choose an outcome,
+. * exposure variables, lag structure and an eligible base-date sample.
+. local id ccode
+
+. local time year
+
+. local y lrgdp
+
+. local hh y5_thh_gdp
+
+. local bus y5_bdebt_gdp
+
+. local x dlrgdp dlcpi drthh drbdebt dlri stir
+
+. local nlags 2
+
+. local hmax 5
+
+. local quantiles 20
+
+. 
+. * The released module uses percentile endpoints 5 and 95 (90%).
+. * To produce 95% instead, set the two endpoints to 2.5 and 97.5.
+. * The published caption says 95%; the released code does not use 95%.
+. local lower 5
+
+. local upper 95
+
+. local attempts 200
+
+. local retained 100
+
+. local seed 28197
+
+. 
+. if "`source'" == "" local source "data/data.dta"
+
+. capture confirm file "`source'"
+
+. if _rc {
+.     di as error "Supply prepared data/data.dta from the journal archive."
+.     exit 601
+. }
+
+. use "`source'", clear
+
+. isid `id' `time'
+
+. xtset `id' `time'
+
+Panel variable: ccode (strongly balanced)
+ Time variable: year, 1870 to 2020
+         Delta: 1 year
+
+. 
+. **# 2. Select event dates, center the controls, and scale credit
+. * Mark the recession peak years but keep all dates for leads and lags.
+. * lrgdp is already 100*log(real GDP per capita); no extra rescaling.
+. gen byte peak = lrgdp_pk == 1 ///
+>     & !inrange(`time',1909,1923) & !inrange(`time',1935,1950) ///
+>     & (!inrange(`time',1931,1944) | country != "Spain")
+
+. 
+. * Center at the average over eligible peaks. With zero centered
+. * regressors, the reference path is the equal-country mean intercept.
+. foreach v in `hh' `bus' {
+  2.     quietly summarize `v' if peak
+  3.     local scale_`v' = 2*r(sd)
+  4.     quietly replace `v' = `v' - r(mean)
+  5. }
+
+. foreach v of varlist L(0/`nlags').(`x') {
+  2.     quietly summarize `v' if peak
+  3.     local tag = subinstr("`v'",".","",.)
+  4.     quietly gen control_`tag' = `v' - r(mean)
+  5. }
+
+. 
+. * Country indicators reproduce the authors' direct fixed effects in
+. * the quantile regression. They do not change the resampling unit.
+. encode country, gen(cn)
+
+. * The released drawing code averages encoded country levels 1 to 17.
+. * Preserve that convention here rather than averaging all data levels.
+. local nc 17
+
+. 
+. 
+. **# 3. Estimate in HiGHS and resample recession observations
+. * Preserve the journal model and credit contrasts. New bootstrap stream:
+. * same row-resampling design, not identical Stata RNG draws or endpoints.
+. * Use the reference average over country indicators 1 to 17.
+. unab controls : control_*
+
+. local sb = `scale_`bus''
+
+. local sh = `scale_`hh''
+
+. forvalues h = 1/`hmax' {
+  2.     gen lhs`h' = F`h'.`y' - `y'
+  3. }
+(140 missing values generated)
+(158 missing values generated)
+(176 missing values generated)
+(194 missing values generated)
+(212 missing values generated)
+
+. tempfile paths
+
+. python:
+----------------------------------------------- python (type end to exit) -------------------------------------------------------------------------------------------------------------------------------
+>>> import os, csv, warnings
+>>> os.environ["OPENBLAS_NUM_THREADS"] = "1"
+>>> os.environ["OMP_NUM_THREADS"] = "1"
+>>> import numpy as np
+>>> from scipy import sparse
+>>> from scipy.optimize import linprog, OptimizeWarning
+>>> from sfi import Data, Macro
+>>> q = int(Macro.getLocal("quantiles"))
+>>> tau = q / 100
+>>> H = int(Macro.getLocal("hmax"))
+>>> seed = int(Macro.getLocal("seed"))
+>>> a = int(Macro.getLocal("attempts"))
+>>> b = int(Macro.getLocal("retained"))
+>>> scale = np.array([float(Macro.getLocal("sh")), float(Macro.getLocal("sb"))])
+>>> reg = ["cn", Macro.getLocal("hh"), Macro.getLocal("bus")]
+>>> reg += Macro.getLocal("controls").split()
+>>> cols = ["peak"] + reg + [f"lhs{h}" for h in range(1, H + 1)]
+>>> D = np.asarray(Data.get(var=cols, missingval=np.nan), dtype=float)
+>>> D = D[D[:, 0] == 1, 1:]
+>>> K = len(reg)
+>>> def indicators(labels):
+...     # Drop one base indicator; add a common intercept below.
+...     levels, codes = np.unique(labels, return_inverse=True)
+...     mask = codes > 0
+...     return sparse.csr_matrix(
+...         (np.ones(mask.sum()), (np.flatnonzero(mask), codes[mask] - 1)),
+...         shape=(len(labels), len(levels) - 1),
+...     )
+... 
+>>> def fit_quantile(y, X, Xt, w):
+...     # Dual of weighted quantile regression: max y'v, X'v=(1-tau)X'w.
+...     # Recover the slopes from the equality-constraint multipliers.
+...     rhs = (1 - tau) * (Xt @ w)
+...     bounds = np.column_stack((np.zeros(len(w)), w))
+...     for method in ("highs-ipm", "highs-ds"):
+...         with warnings.catch_warnings():
+...             warnings.filterwarnings("ignore", category=OptimizeWarning)
+...             sol = linprog(-y, A_eq=Xt, b_eq=rhs, bounds=bounds,
+...                           method=method, options={"threads": 1})
+...         if not sol.success:
+...             continue
+...         beta = -sol.eqlin.marginals
+...         u = y - X @ beta
+...         loss = np.sum(w * np.maximum(tau * u, (tau - 1) * u))
+...         dual = -sol.fun - (1 - tau) * np.dot(w, y)
+...         if abs(loss - dual) <= 1e-6 * max(1.0, loss):
+...             return beta
+...     raise RuntimeError("HiGHS could not verify the quantile fit.")
+... 
+... 
+>>> with open(Macro.getLocal("paths"), "w", newline="") as f:
+...     out = csv.writer(f)
+...     out.writerow(["quantile", "horizon", "n", "baseline", "business",
+...                   "household", "business_lo", "business_hi",
+...                   "household_lo", "household_hi", "n_draws"])
+...     out.writerow([q, 0, "", 0, 0, 0, 0, 0, 0, 0, ""])
+...     for h in range(1, H + 1):
+...         z = D[:, [*range(K), K + h - 1]]
+...         z = z[np.isfinite(z).all(axis=1)]
+...         Y = z[:, -1]
+...         A = np.column_stack((z[:, 1:-1], np.ones(len(Y))))
+...         X = sparse.hstack((A, indicators(z[:, 0])), format="csr")
+...         Xt = X.T.tocsr()
+...         first = fit_quantile(Y, X, Xt, np.ones(len(Y)))
+...         levels = np.unique(z[:, 0])
+...         included = (levels[1:] >= 1) & (levels[1:] <= 17)
+...         intercept = first[A.shape[1] - 1]
+...         intercept += np.sum(first[A.shape[1]:][included]) / 17
+...         rng = np.random.default_rng(seed + h)
+...         draws = []
+...         for j in range(a):
+...             w = np.bincount(rng.integers(len(Y), size=len(Y)),
+...                             minlength=len(Y))
+...             try:
+...                 draws.append(fit_quantile(Y, X, Xt, w)[:2] * scale)
+...             except RuntimeError:
+...                 continue
+...             if len(draws) == b:
+...                 break
+...         if len(draws) < 2:
+...             raise RuntimeError("Too few verified RFS bootstrap fits.")
+...         lo, hi = np.quantile(draws, [.05, .95], axis=0)
+...         house, business = first[:2] * scale
+...         out.writerow([q, h, len(Y), intercept, intercept + business,
+...                       intercept + house, intercept + lo[1],
+...                       intercept + hi[1], intercept + lo[0],
+...                       intercept + hi[0], len(draws)])
+...         print(f"RFS Q{q} h={h}: {len(draws)} checked fits.", flush=True)
+106
+22
+148
+RFS Q20 h=1: 100 checked fits.
+148
+RFS Q20 h=2: 100 checked fits.
+148
+RFS Q20 h=3: 100 checked fits.
+145
+RFS Q20 h=4: 100 checked fits.
+149
+RFS Q20 h=5: 100 checked fits.
+>>> end
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+. 
+. **# 4. Export the paths and draw the figure
+. * Bands reuse the baseline point estimate, as in the released module.
+. * They do not test whether the 20th and 80th percentile paths differ.
+. import delimited using "`paths'", clear asdouble
+(encoding automatically selected: ISO-8859-9)
+(11 vars, 6 obs)
+
+. isid quantile horizon
+
+. local width = `upper' - `lower'
+
+. gen byte band_width = `width'
+
+. export excel using "output/Figure_A04_RFS_Q20.xlsx", ///
+>     firstrow(variables) replace
+file output/Figure_A04_RFS_Q20.xlsx saved
+
+. egen double ymin = rowmin(baseline business_lo household_lo)
+
+. egen double ymax = rowmax(baseline business_hi household_hi)
+
+. quietly summarize ymin
+
+. local bottom = min(-15, floor(r(min)/5)*5)
+
+. quietly summarize ymax
+
+. local top = max(15, ceil(r(max)/5)*5)
+
+. foreach q of local quantiles {
+  2.     twoway ///
+>       (rarea business_hi business_lo horizon if quantile==`q', ///
+>         fcolor(navy%12) lcolor(navy%22) lwidth(vthin)) ///
+>       (rarea household_hi household_lo horizon if quantile==`q', ///
+>         fcolor(maroon%12) lcolor(maroon%22) lwidth(vthin)) ///
+>       (line baseline horizon if quantile==`q', lcolor(black)) ///
+>       (line business horizon if quantile==`q', ///
+>         lcolor(navy) lpattern(dash) lwidth(medthick)) ///
+>       (line household horizon if quantile==`q', ///
+>         lcolor(maroon) lpattern(longdash) lwidth(medthick)), ///
+>       yline(0, lcolor(gs7) lpattern(shortdash)) xlabel(0(1)`hmax') ///
+>       ylabel(`bottom'(5)`top', angle(horizontal) grid glcolor(gs14)) ///
+>       xtitle("Years since the recession peak") ///
+>       note("HiGHS fit and recession-observation bootstrap.", size(vsmall)) ///
+>       ytitle("Change in real GDP per capita (log points)") ///
+>       title("Private credit and recession recoveries", size(medium)) ///
+>       subtitle("Conditional `q'th percentile | 90% pointwise row-bootstrap bands", ///
+>         size(small)) ///
+>       legend(order(3 "Baseline" 4 "Business credit, +2 SD" ///
+>                    5 "Household credit, +2 SD") ///
+>         pos(6) rows(1) size(small) region(lstyle(none))) ///
+>       graphregion(color(white)) plotregion(color(white)) ///
+>       xsize(7) ysize(4.4) name(rfsqlp, replace)
+  3.     graph export "output/Figure_A04_RFS_Q`q'.pdf", name(rfsqlp) replace
+  4.     graph export "output/Figure_A04_RFS_Q`q'.png", ///
+>         name(rfsqlp) width(2400) replace
+  5. }
+file output/Figure_A04_RFS_Q20.pdf saved as PDF format
+file output/Figure_A04_RFS_Q20.png saved as PNG format
+
+. 
+end of do-file
+
+. do "code/Figure_A04_RFS_Q50.do" "data/data.dta" "`python_exec'"
+
+. version 17.0
+
+. args source python_exec
+
+. clear all
+
+. set more off
+
+. set scheme s1color
+
+. capture graph set window fontface "Palatino Linotype"
+
+. 
+. * Run from the archive root or the code directory.
+. local here = subinstr(c(pwd), char(92), "/", .)
+
+. if lower(substr("`here'", -5, 5)) == "/code" quietly cd ..
+
+. capture mkdir "output"
+
+. 
+. * Stata detects Python. Optionally supply its absolute path as argument 2.
+. * This sets Python for the current Stata session, not permanently.
+. if "`python_exec'" != "" capture python set exec "`python_exec'"
+
+. capture python which scipy
+
+. if _rc {
+.     di as error "Set Python in Stata and install NumPy and SciPy."
+.     di as error "Use python query or see README.md."
+.     exit 499
+. }
+
+. 
+. 
+. 
+. **# 1. User settings and inputs
+. * This is the released journal-vintage application (Appendix Figure A.4).
+. * The older working-paper Figure 6 uses a different, unverified input vintage.
+. * For other panels: name numeric ID/time fields and choose an outcome,
+. * exposure variables, lag structure and an eligible base-date sample.
+. local id ccode
+
+. local time year
+
+. local y lrgdp
+
+. local hh y5_thh_gdp
+
+. local bus y5_bdebt_gdp
+
+. local x dlrgdp dlcpi drthh drbdebt dlri stir
+
+. local nlags 2
+
+. local hmax 5
+
+. local quantiles 50
+
+. 
+. * The released module uses percentile endpoints 5 and 95 (90%).
+. * For another band, update the endpoints here and in np.quantile().
+. * The published caption says 95%; the released code does not use 95%.
+. local lower 5
+
+. local upper 95
+
+. local attempts 200
+
+. local retained 100
+
+. local seed 28197
+
+. 
+. if "`source'" == "" local source "data/data.dta"
+
+. capture confirm file "`source'"
+
+. if _rc {
+.     di as error "Supply prepared data/data.dta from the journal archive."
+.     exit 601
+. }
+
+. use "`source'", clear
+
+. isid `id' `time'
+
+. xtset `id' `time'
+
+Panel variable: ccode (strongly balanced)
+ Time variable: year, 1870 to 2020
+         Delta: 1 year
+
+. 
+. **# 2. Select event dates, center the controls, and scale credit
+. * Mark the recession peak years but keep all dates for leads and lags.
+. * lrgdp is already 100*log(real GDP per capita); no extra rescaling.
+. gen byte peak = lrgdp_pk == 1 ///
+>     & !inrange(`time',1909,1923) & !inrange(`time',1935,1950) ///
+>     & (!inrange(`time',1931,1944) | country != "Spain")
+
+. 
+. * Center at the average over eligible peaks. With zero centered
+. * regressors, the reference path is the equal-country mean intercept.
+. foreach v in `hh' `bus' {
+  2.     quietly summarize `v' if peak
+  3.     local scale_`v' = 2*r(sd)
+  4.     quietly replace `v' = `v' - r(mean)
+  5. }
+
+. foreach v of varlist L(0/`nlags').(`x') {
+  2.     quietly summarize `v' if peak
+  3.     local tag = subinstr("`v'",".","",.)
+  4.     quietly gen control_`tag' = `v' - r(mean)
+  5. }
+
+. 
+. * Country indicators reproduce the authors' direct fixed effects in
+. * the quantile regression. They do not change the resampling unit.
+. encode country, gen(cn)
+
+. * The released drawing code averages encoded country levels 1 to 17.
+. * Preserve that convention here rather than averaging all data levels.
+. local nc 17
+
+. 
+. 
+. **# 3. Estimate in HiGHS and resample recession observations
+. * Preserve the journal model and credit contrasts. New bootstrap stream:
+. * same row-resampling design, not identical Stata RNG draws or endpoints.
+. * Use the reference average over country indicators 1 to 17.
+. unab controls : control_*
+
+. local sb = `scale_`bus''
+
+. local sh = `scale_`hh''
+
+. forvalues h = 1/`hmax' {
+  2.     gen lhs`h' = F`h'.`y' - `y'
+  3. }
+(140 missing values generated)
+(158 missing values generated)
+(176 missing values generated)
+(194 missing values generated)
+(212 missing values generated)
+
+. tempfile paths
+
+. python:
+----------------------------------------------- python (type end to exit) -------------------------------------------------------------------------------------------------------------------------------
+>>> import os, csv, warnings
+>>> os.environ["OPENBLAS_NUM_THREADS"] = "1"
+>>> os.environ["OMP_NUM_THREADS"] = "1"
+>>> import numpy as np
+>>> from scipy import sparse
+>>> from scipy.optimize import linprog, OptimizeWarning
+>>> from sfi import Data, Macro
+>>> q = int(Macro.getLocal("quantiles"))
+>>> tau = q / 100
+>>> H = int(Macro.getLocal("hmax"))
+>>> seed = int(Macro.getLocal("seed"))
+>>> a = int(Macro.getLocal("attempts"))
+>>> b = int(Macro.getLocal("retained"))
+>>> scale = np.array([float(Macro.getLocal("sh")), float(Macro.getLocal("sb"))])
+>>> reg = ["cn", Macro.getLocal("hh"), Macro.getLocal("bus")]
+>>> reg += Macro.getLocal("controls").split()
+>>> cols = ["peak"] + reg + [f"lhs{h}" for h in range(1, H + 1)]
+>>> D = np.asarray(Data.get(var=cols, missingval=np.nan), dtype=float)
+>>> D = D[D[:, 0] == 1, 1:]
+>>> K = len(reg)
+>>> def indicators(labels):
+...     # Drop one base indicator; add a common intercept below.
+...     levels, codes = np.unique(labels, return_inverse=True)
+...     mask = codes > 0
+...     return sparse.csr_matrix(
+...         (np.ones(mask.sum()), (np.flatnonzero(mask), codes[mask] - 1)),
+...         shape=(len(labels), len(levels) - 1),
+...     )
+... 
+>>> def fit_quantile(y, X, Xt, w):
+...     # Dual of weighted quantile regression: max y'v, X'v=(1-tau)X'w.
+...     # Recover the slopes from the equality-constraint multipliers.
+...     rhs = (1 - tau) * (Xt @ w)
+...     bounds = np.column_stack((np.zeros(len(w)), w))
+...     for method in ("highs-ipm", "highs-ds"):
+...         with warnings.catch_warnings():
+...             warnings.filterwarnings("ignore", category=OptimizeWarning)
+...             sol = linprog(-y, A_eq=Xt, b_eq=rhs, bounds=bounds,
+...                           method=method, options={"threads": 1})
+...         if not sol.success:
+...             continue
+...         beta = -sol.eqlin.marginals
+...         u = y - X @ beta
+...         loss = np.sum(w * np.maximum(tau * u, (tau - 1) * u))
+...         dual = -sol.fun - (1 - tau) * np.dot(w, y)
+...         if abs(loss - dual) <= 1e-6 * max(1.0, loss):
+...             return beta
+...     raise RuntimeError("HiGHS could not verify the quantile fit.")
+... 
+... 
+>>> with open(Macro.getLocal("paths"), "w", newline="") as f:
+...     out = csv.writer(f)
+...     out.writerow(["quantile", "horizon", "n", "baseline", "business",
+...                   "household", "business_lo", "business_hi",
+...                   "household_lo", "household_hi", "n_draws"])
+...     out.writerow([q, 0, "", 0, 0, 0, 0, 0, 0, 0, ""])
+...     for h in range(1, H + 1):
+...         z = D[:, [*range(K), K + h - 1]]
+...         z = z[np.isfinite(z).all(axis=1)]
+...         Y = z[:, -1]
+...         A = np.column_stack((z[:, 1:-1], np.ones(len(Y))))
+...         X = sparse.hstack((A, indicators(z[:, 0])), format="csr")
+...         Xt = X.T.tocsr()
+...         first = fit_quantile(Y, X, Xt, np.ones(len(Y)))
+...         levels = np.unique(z[:, 0])
+...         included = (levels[1:] >= 1) & (levels[1:] <= 17)
+...         intercept = first[A.shape[1] - 1]
+...         intercept += np.sum(first[A.shape[1]:][included]) / 17
+...         rng = np.random.default_rng(seed + h)
+...         draws = []
+...         for j in range(a):
+...             w = np.bincount(rng.integers(len(Y), size=len(Y)),
+...                             minlength=len(Y))
+...             try:
+...                 draws.append(fit_quantile(Y, X, Xt, w)[:2] * scale)
+...             except RuntimeError:
+...                 continue
+...             if len(draws) == b:
+...                 break
+...         if len(draws) < 2:
+...             raise RuntimeError("Too few verified RFS bootstrap fits.")
+...         lo, hi = np.quantile(draws, [.05, .95], axis=0)
+...         house, business = first[:2] * scale
+...         out.writerow([q, h, len(Y), intercept, intercept + business,
+...                       intercept + house, intercept + lo[1],
+...                       intercept + hi[1], intercept + lo[0],
+...                       intercept + hi[0], len(draws)])
+...         print(f"RFS Q{q} h={h}: {len(draws)} checked fits.", flush=True)
+106
+22
+152
+RFS Q50 h=1: 100 checked fits.
+151
+RFS Q50 h=2: 100 checked fits.
+150
+RFS Q50 h=3: 100 checked fits.
+148
+RFS Q50 h=4: 100 checked fits.
+146
+RFS Q50 h=5: 100 checked fits.
+>>> end
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+. 
+. **# 4. Export the paths and draw the figure
+. * Bands reuse the baseline point estimate, as in the released module.
+. * They are pointwise, not joint or cross-quantile tests.
+. import delimited using "`paths'", clear asdouble
+(encoding automatically selected: ISO-8859-9)
+(11 vars, 6 obs)
+
+. isid quantile horizon
+
+. local width = `upper' - `lower'
+
+. gen byte band_width = `width'
+
+. export excel using "output/Figure_A04_RFS_Q50.xlsx", ///
+>     firstrow(variables) replace
+file output/Figure_A04_RFS_Q50.xlsx saved
+
+. egen double ymin = rowmin(baseline business_lo household_lo)
+
+. egen double ymax = rowmax(baseline business_hi household_hi)
+
+. quietly summarize ymin
+
+. local bottom = min(-15, floor(r(min)/5)*5)
+
+. quietly summarize ymax
+
+. local top = max(15, ceil(r(max)/5)*5)
+
+. foreach q of local quantiles {
+  2.     twoway ///
+>       (rarea business_hi business_lo horizon if quantile==`q', ///
+>         fcolor(navy%12) lcolor(navy%22) lwidth(vthin)) ///
+>       (rarea household_hi household_lo horizon if quantile==`q', ///
+>         fcolor(maroon%12) lcolor(maroon%22) lwidth(vthin)) ///
+>       (line baseline horizon if quantile==`q', lcolor(black)) ///
+>       (line business horizon if quantile==`q', ///
+>         lcolor(navy) lpattern(dash) lwidth(medthick)) ///
+>       (line household horizon if quantile==`q', ///
+>         lcolor(maroon) lpattern(longdash) lwidth(medthick)), ///
+>       yline(0, lcolor(gs7) lpattern(shortdash)) xlabel(0(1)`hmax') ///
+>       ylabel(`bottom'(5)`top', angle(horizontal) grid glcolor(gs14)) ///
+>       xtitle("Years since the recession peak") ///
+>       note("HiGHS fit and recession-observation bootstrap.", size(vsmall)) ///
+>       ytitle("Change in real GDP per capita (log points)") ///
+>       title("Private credit and recession recoveries", size(medium)) ///
+>       subtitle("Conditional `q'th percentile | 90% pointwise row-bootstrap bands", ///
+>         size(small)) ///
+>       legend(order(3 "Baseline" 4 "Business credit, +2 SD" ///
+>                    5 "Household credit, +2 SD") ///
+>         pos(6) rows(1) size(small) region(lstyle(none))) ///
+>       graphregion(color(white)) plotregion(color(white)) ///
+>       xsize(7) ysize(4.4) name(rfsqlp, replace)
+  3.     graph export "output/Figure_A04_RFS_Q`q'.pdf", name(rfsqlp) replace
+  4.     graph export "output/Figure_A04_RFS_Q`q'.png", ///
+>         name(rfsqlp) width(2400) replace
+  5. }
+file output/Figure_A04_RFS_Q50.pdf saved as PDF format
+file output/Figure_A04_RFS_Q50.png saved as PNG format
+
+. 
+end of do-file
+
+. do "code/Figure_A04_RFS_Q80.do" "data/data.dta" "`python_exec'"
+
+. version 17.0
+
+. args source python_exec
+
+. clear all
+
+. set more off
+
+. set scheme s1color
+
+. capture graph set window fontface "Palatino Linotype"
+
+. 
+. * Run from the archive root or the code directory.
+. local here = subinstr(c(pwd), char(92), "/", .)
+
+. if lower(substr("`here'", -5, 5)) == "/code" quietly cd ..
+
+. capture mkdir "output"
+
+. 
+. * Stata detects Python. Optionally supply its absolute path as argument 3.
+. * This sets Python for the current Stata session, not permanently.
+. if "`python_exec'" != "" capture python set exec "`python_exec'"
+
+. capture python which scipy
+
+. if _rc {
+.     di as error "Set Python in Stata and install NumPy and SciPy."
+.     di as error "Use python query or see README.md."
+.     exit 499
+. }
+
+. 
+. 
+. 
+. **# 1. User settings and inputs
+. * This is the released journal-vintage application (Appendix Figure A.4).
+. * The older working-paper Figure 6 uses a different, unverified input vintage.
+. * For other panels: name numeric ID/time fields and choose an outcome,
+. * exposure variables, lag structure and an eligible base-date sample.
+. local id ccode
+
+. local time year
+
+. local y lrgdp
+
+. local hh y5_thh_gdp
+
+. local bus y5_bdebt_gdp
+
+. local x dlrgdp dlcpi drthh drbdebt dlri stir
+
+. local nlags 2
+
+. local hmax 5
+
+. local quantiles 80
+
+. 
+. * The released module uses percentile endpoints 5 and 95 (90%).
+. * To produce 95% instead, set the two endpoints to 2.5 and 97.5.
+. * The published caption says 95%; the released code does not use 95%.
+. local lower 5
+
+. local upper 95
+
+. local attempts 200
+
+. local retained 100
+
+. local seed 28197
+
+. 
+. if "`source'" == "" local source "data/data.dta"
+
+. capture confirm file "`source'"
+
+. if _rc {
+.     di as error "Supply prepared data/data.dta from the journal archive."
+.     exit 601
+. }
+
+. use "`source'", clear
+
+. isid `id' `time'
+
+. xtset `id' `time'
+
+Panel variable: ccode (strongly balanced)
+ Time variable: year, 1870 to 2020
+         Delta: 1 year
+
+. 
+. **# 2. Select event dates, center the controls, and scale credit
+. * Mark the recession peak years but keep all dates for leads and lags.
+. * lrgdp is already 100*log(real GDP per capita); no extra rescaling.
+. gen byte peak = lrgdp_pk == 1 ///
+>     & !inrange(`time',1909,1923) & !inrange(`time',1935,1950) ///
+>     & (!inrange(`time',1931,1944) | country != "Spain")
+
+. 
+. * Center at the average over eligible peaks. With zero centered
+. * regressors, the reference path is the equal-country mean intercept.
+. foreach v in `hh' `bus' {
+  2.     quietly summarize `v' if peak
+  3.     local scale_`v' = 2*r(sd)
+  4.     quietly replace `v' = `v' - r(mean)
+  5. }
+
+. foreach v of varlist L(0/`nlags').(`x') {
+  2.     quietly summarize `v' if peak
+  3.     local tag = subinstr("`v'",".","",.)
+  4.     quietly gen control_`tag' = `v' - r(mean)
+  5. }
+
+. 
+. * Country indicators reproduce the authors' direct fixed effects in
+. * the quantile regression. They do not change the resampling unit.
+. encode country, gen(cn)
+
+. * The released drawing code averages encoded country levels 1 to 17.
+. * Preserve that convention here rather than averaging all data levels.
+. local nc 17
+
+. 
+. 
+. **# 3. Estimate in HiGHS and resample recession observations
+. * Preserve the journal model and credit contrasts. New bootstrap stream:
+. * same row-resampling design, not identical Stata RNG draws or endpoints.
+. * Use the reference average over country indicators 1 to 17.
+. unab controls : control_*
+
+. local sb = `scale_`bus''
+
+. local sh = `scale_`hh''
+
+. forvalues h = 1/`hmax' {
+  2.     gen lhs`h' = F`h'.`y' - `y'
+  3. }
+(140 missing values generated)
+(158 missing values generated)
+(176 missing values generated)
+(194 missing values generated)
+(212 missing values generated)
+
+. tempfile paths
+
+. python:
+----------------------------------------------- python (type end to exit) -------------------------------------------------------------------------------------------------------------------------------
+>>> import os, csv, warnings
+>>> os.environ["OPENBLAS_NUM_THREADS"] = "1"
+>>> os.environ["OMP_NUM_THREADS"] = "1"
+>>> import numpy as np
+>>> from scipy import sparse
+>>> from scipy.optimize import linprog, OptimizeWarning
+>>> from sfi import Data, Macro
+>>> q = int(Macro.getLocal("quantiles"))
+>>> tau = q / 100
+>>> H = int(Macro.getLocal("hmax"))
+>>> seed = int(Macro.getLocal("seed"))
+>>> a = int(Macro.getLocal("attempts"))
+>>> b = int(Macro.getLocal("retained"))
+>>> scale = np.array([float(Macro.getLocal("sh")), float(Macro.getLocal("sb"))])
+>>> reg = ["cn", Macro.getLocal("hh"), Macro.getLocal("bus")]
+>>> reg += Macro.getLocal("controls").split()
+>>> cols = ["peak"] + reg + [f"lhs{h}" for h in range(1, H + 1)]
+>>> D = np.asarray(Data.get(var=cols, missingval=np.nan), dtype=float)
+>>> D = D[D[:, 0] == 1, 1:]
+>>> K = len(reg)
+>>> def indicators(labels):
+...     # Drop one base indicator; add a common intercept below.
+...     levels, codes = np.unique(labels, return_inverse=True)
+...     mask = codes > 0
+...     return sparse.csr_matrix(
+...         (np.ones(mask.sum()), (np.flatnonzero(mask), codes[mask] - 1)),
+...         shape=(len(labels), len(levels) - 1),
+...     )
+... 
+>>> def fit_quantile(y, X, Xt, w):
+...     # Dual of weighted quantile regression: max y'v, X'v=(1-tau)X'w.
+...     # Recover the slopes from the equality-constraint multipliers.
+...     rhs = (1 - tau) * (Xt @ w)
+...     bounds = np.column_stack((np.zeros(len(w)), w))
+...     for method in ("highs-ipm", "highs-ds"):
+...         with warnings.catch_warnings():
+...             warnings.filterwarnings("ignore", category=OptimizeWarning)
+...             sol = linprog(-y, A_eq=Xt, b_eq=rhs, bounds=bounds,
+...                           method=method, options={"threads": 1})
+...         if not sol.success:
+...             continue
+...         beta = -sol.eqlin.marginals
+...         u = y - X @ beta
+...         loss = np.sum(w * np.maximum(tau * u, (tau - 1) * u))
+...         dual = -sol.fun - (1 - tau) * np.dot(w, y)
+...         if abs(loss - dual) <= 1e-6 * max(1.0, loss):
+...             return beta
+...     raise RuntimeError("HiGHS could not verify the quantile fit.")
+... 
+... 
+>>> with open(Macro.getLocal("paths"), "w", newline="") as f:
+...     out = csv.writer(f)
+...     out.writerow(["quantile", "horizon", "n", "baseline", "business",
+...                   "household", "business_lo", "business_hi",
+...                   "household_lo", "household_hi", "n_draws"])
+...     out.writerow([q, 0, "", 0, 0, 0, 0, 0, 0, 0, ""])
+...     for h in range(1, H + 1):
+...         z = D[:, [*range(K), K + h - 1]]
+...         z = z[np.isfinite(z).all(axis=1)]
+...         Y = z[:, -1]
+...         A = np.column_stack((z[:, 1:-1], np.ones(len(Y))))
+...         X = sparse.hstack((A, indicators(z[:, 0])), format="csr")
+...         Xt = X.T.tocsr()
+...         first = fit_quantile(Y, X, Xt, np.ones(len(Y)))
+...         levels = np.unique(z[:, 0])
+...         included = (levels[1:] >= 1) & (levels[1:] <= 17)
+...         intercept = first[A.shape[1] - 1]
+...         intercept += np.sum(first[A.shape[1]:][included]) / 17
+...         rng = np.random.default_rng(seed + h)
+...         draws = []
+...         for j in range(a):
+...             w = np.bincount(rng.integers(len(Y), size=len(Y)),
+...                             minlength=len(Y))
+...             try:
+...                 draws.append(fit_quantile(Y, X, Xt, w)[:2] * scale)
+...             except RuntimeError:
+...                 continue
+...             if len(draws) == b:
+...                 break
+...         if len(draws) < 2:
+...             raise RuntimeError("Too few verified RFS bootstrap fits.")
+...         lo, hi = np.quantile(draws, [.05, .95], axis=0)
+...         house, business = first[:2] * scale
+...         out.writerow([q, h, len(Y), intercept, intercept + business,
+...                       intercept + house, intercept + lo[1],
+...                       intercept + hi[1], intercept + lo[0],
+...                       intercept + hi[0], len(draws)])
+...         print(f"RFS Q{q} h={h}: {len(draws)} checked fits.", flush=True)
+106
+22
+156
+RFS Q80 h=1: 100 checked fits.
+152
+RFS Q80 h=2: 100 checked fits.
+147
+RFS Q80 h=3: 100 checked fits.
+145
+RFS Q80 h=4: 100 checked fits.
+145
+RFS Q80 h=5: 100 checked fits.
+>>> end
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+. 
+. **# 4. Export the paths and draw the figure
+. * Bands reuse the baseline point estimate, as in the released module.
+. * They do not test whether the 20th and 80th percentile paths differ.
+. import delimited using "`paths'", clear asdouble
+(encoding automatically selected: ISO-8859-9)
+(11 vars, 6 obs)
+
+. isid quantile horizon
+
+. local width = `upper' - `lower'
+
+. gen byte band_width = `width'
+
+. export excel using "output/Figure_A04_RFS_Q80.xlsx", ///
+>     firstrow(variables) replace
+file output/Figure_A04_RFS_Q80.xlsx saved
+
+. egen double ymin = rowmin(baseline business_lo household_lo)
+
+. egen double ymax = rowmax(baseline business_hi household_hi)
+
+. quietly summarize ymin
+
+. local bottom = min(-15, floor(r(min)/5)*5)
+
+. quietly summarize ymax
+
+. local top = max(15, ceil(r(max)/5)*5)
+
+. foreach q of local quantiles {
+  2.     twoway ///
+>       (rarea business_hi business_lo horizon if quantile==`q', ///
+>         fcolor(navy%12) lcolor(navy%22) lwidth(vthin)) ///
+>       (rarea household_hi household_lo horizon if quantile==`q', ///
+>         fcolor(maroon%12) lcolor(maroon%22) lwidth(vthin)) ///
+>       (line baseline horizon if quantile==`q', lcolor(black)) ///
+>       (line business horizon if quantile==`q', ///
+>         lcolor(navy) lpattern(dash) lwidth(medthick)) ///
+>       (line household horizon if quantile==`q', ///
+>         lcolor(maroon) lpattern(longdash) lwidth(medthick)), ///
+>       yline(0, lcolor(gs7) lpattern(shortdash)) xlabel(0(1)`hmax') ///
+>       ylabel(`bottom'(5)`top', angle(horizontal) grid glcolor(gs14)) ///
+>       xtitle("Years since the recession peak") ///
+>       note("HiGHS fit and recession-observation bootstrap.", size(vsmall)) ///
+>       ytitle("Change in real GDP per capita (log points)") ///
+>       title("Private credit and recession recoveries", size(medium)) ///
+>       subtitle("Conditional `q'th percentile | 90% pointwise row-bootstrap bands", ///
+>         size(small)) ///
+>       legend(order(3 "Baseline" 4 "Business credit, +2 SD" ///
+>                    5 "Household credit, +2 SD") ///
+>         pos(6) rows(1) size(small) region(lstyle(none))) ///
+>       graphregion(color(white)) plotregion(color(white)) ///
+>       xsize(7) ysize(4.4) name(rfsqlp, replace)
+  3.     graph export "output/Figure_A04_RFS_Q`q'.pdf", name(rfsqlp) replace
+  4.     graph export "output/Figure_A04_RFS_Q`q'.png", ///
+>         name(rfsqlp) width(2400) replace
+  5. }
+file output/Figure_A04_RFS_Q80.pdf saved as PDF format
+file output/Figure_A04_RFS_Q80.png saved as PNG format
+
+. 
+end of do-file
+
+. 
+. **# Report elapsed time and close the log
+. local finished = clock(c(current_date) + " " + c(current_time), "DMYhms")
+
+. display as text "Elapsed time (seconds): " ///
+>     as result %9.1f ((`finished' - `started') / 1000)
+Elapsed time (seconds):     560.0
+
+. log close qlp_master
+      name:  qlp_master
+       log:  C:\Users\jamel\Dropbox\Latex\PROJECTS\27-01-quantile-lp\Quantile_LP_Stata_Python_V2\output/00_MASTER.log
+  log type:  text
+ closed on:  13 Dec 2026, 08:34:20
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
