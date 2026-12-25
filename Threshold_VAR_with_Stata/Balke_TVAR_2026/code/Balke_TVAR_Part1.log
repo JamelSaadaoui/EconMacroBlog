@@ -1,0 +1,391 @@
+
+  ___  ____  ____  ____  ____ ®
+ /__    /   ____/   /   ____/      StataNow 19.5
+___/   /   /___/   /   /___/       MP—Parallel Edition
+
+ Statistics and Data Science       Copyright 1985-2025 StataCorp LLC
+                                   StataCorp
+                                   4905 Lakeway Drive
+                                   College Station, Texas 77845 USA
+                                   800-782-8272        https://www.stata.com
+                                   979-696-4600        service@stata.com
+
+Stata license: 31-user 4-core network, expiring 13 May 2027
+Serial number: 501909370385
+  Licensed to: Jamel Saadaoui
+               Timberlake
+
+Notes:
+      1. Stata is running in batch mode.
+      2. Unicode is supported; see help unicode_advice.
+      3. More than 2 billion observations are allowed; see help obs_advice.
+      4. Maximum number of variables is set to 120,000; see help set_maxvar.
+
+. do Balke_TVAR_Part1.do 
+
+. version 17.0
+
+. clear all
+
+. set more off
+
+. set type double
+
+. set scheme s2mono
+
+. graph set window fontface "Palatino Linotype"
+
+. 
+. **# 0. Parameters (edit this block for your own data)
+. global BALKE       1                   // 1: original data; 0: own data
+
+. global DATAFILE    "data/Balke_Quarterly.dta" // change for own data
+
+. global TIMEVAR     quarter             // numeric, regular time index
+
+. global YLIST       d1y d1p money credit // Cholesky ordering
+
+. global CREDIT      credit              // must belong to YLIST
+
+. global FIRST       tq(1960q1)          // first outcome observation
+
+. global LAST        tq(1997q3)          // last outcome observation
+
+. global P           4                   // VAR lags
+
+. global DELAY       1                   // threshold delay
+
+. global MALENGTH    2                   // trailing moving-average length
+
+. global PI          0.15                // trimming (plus regressors)
+
+. global NBOOT       500                 // bootstrap/simulation repetitions
+
+. global RNGSEED     20261225
+
+. 
+. 
+. **# 1. Locate the archive and read the labelled Stata dataset
+. * Set BALKE=0 and DATAFILE to use your own transformed time series.
+. capture confirm file "$DATAFILE"
+
+. if _rc {
+.     capture confirm file "../$DATAFILE"
+.     if !_rc cd ..
+C:\Users\jamel\Dropbox\Documents\blog-data\2025-blog\Threshold_VAR\Balke_TVAR_2
+> 026
+. }
+
+. if $BALKE == 1 {
+.     * The distributed data are ready to use; rebuild if necessary.
+.     capture confirm file "$DATAFILE"
+.     if _rc {
+.         capture confirm file "data/flofund2.dat"
+.         if _rc {
+.             capture confirm file "../data/flofund2.dat"
+.             if !_rc cd ..
+.         }
+.         do "code/Prepare_Data.do"
+.     }
+. }
+
+. capture mkdir "outputs"
+
+. capture log close _all
+
+. log using "outputs/Balke_TVAR_Part1.log", text replace
+-------------------------------------------------------------------------------
+      name:  <unnamed>
+       log:  C:\Users\jamel\Dropbox\Documents\blog-data\2025-blog\Threshold_VAR
+> \Balke_TVAR_2026\outputs/Balke_TVAR_Part1.log
+  log type:  text
+ opened on:  25 Dec 2026, 20:15:21
+
+. set seed $RNGSEED
+
+. use "$DATAFILE", clear
+(Balke (2000) quarterly US data, original RATS vintage)
+
+. sort $TIMEVAR
+
+. tsset $TIMEVAR
+
+Time variable: quarter, 1947q1 to 1997q4
+        Delta: 1 quarter
+
+. isid $TIMEVAR
+
+. foreach v of global YLIST {
+  2.     confirm numeric variable `v'
+  3. }
+
+. local K : word count $YLIST
+
+. local CIDX 0
+
+. local j 0
+
+. foreach v of global YLIST {
+  2.     local ++j
+  3.     if "`v'" == "$CREDIT" local CIDX `j'
+  4. }
+
+. assert `CIDX' > 0
+
+. assert $P >= $DELAY + $MALENGTH - 1
+
+. assert $DELAY >= 1 & $MALENGTH >= 1 & $P >= 1
+
+. assert $PI >= 0 & $PI < .5
+
+. assert $NBOOT >= 1
+
+. 
+. **# 2. Construct lags and the predetermined threshold variable
+. local laglist
+
+. forvalues l = 1/$P {
+  2.     foreach v of global YLIST {
+  3.         tempvar lag
+  4.         gen double `lag' = L`l'.`v'
+  5.         local laglist `laglist' `lag'
+  6.     }
+  7. }
+(2 missing values generated)
+(2 missing values generated)
+(31 missing values generated)
+(48 missing values generated)
+(3 missing values generated)
+(3 missing values generated)
+(32 missing values generated)
+(49 missing values generated)
+(4 missing values generated)
+(4 missing values generated)
+(33 missing values generated)
+(50 missing values generated)
+(5 missing values generated)
+(5 missing values generated)
+(34 missing values generated)
+(51 missing values generated)
+
+. tempvar q sample
+
+. gen double `q' = 0
+
+. local final = $DELAY + $MALENGTH - 1
+
+. forvalues l = $DELAY/`final' {
+  2.     replace `q' = `q' + L`l'.$CREDIT/$MALENGTH
+  3. }
+(204 real changes made, 48 to missing)
+(156 real changes made, 1 to missing)
+
+. gen byte `sample' = inrange($TIMEVAR, $FIRST, $LAST)
+
+. markout `sample' $YLIST `laglist' `q'
+
+. count if `sample'
+  151
+
+. assert r(N) > 2*(1+`K'*$P)
+
+. display as text "VAR estimation observations: " as result r(N)
+VAR estimation observations: 151
+
+. 
+. **# 3. Estimate linear and threshold VARs by OLS (Mata)
+. * X has a constant, then the variables at lag 1, lag 2, ...
+. * The two regimes use identical regressors but separate coefficients.
+. mata:
+------------------------------------------------- mata (type end to exit) -----
+: real matrix tvar_resid(real matrix X, real matrix Y)
+> {
+>     return(Y - X*qrsolve(X,Y))
+> }
+
+: 
+: real scalar tvar_ldet(real matrix S)
+> {
+>     real matrix C
+>     C = cholesky(S)
+>     if (hasmissing(C) | min(diagonal(C))<=0) return(.)
+>     return(2*sum(ln(diagonal(C))))
+> }
+
+: 
+: real matrix tvar_grid(real colvector q, real scalar nreg,
+>                        real scalar trim)
+> {
+>     real scalar skip, n
+>     real colvector sorted
+>     n = rows(q)
+>     skip = floor(trim*n) + nreg
+>     if (2*skip >= n) {
+>         errprintf("No admissible threshold: reduce lags or trimming.\n")
+>         _error(3498)
+>     }
+>     // Retain repeated observations, as in the RATS programme.
+>     sorted = sort(q,1)
+>     return(sorted[(skip+1)..(n-skip),.])
+> }
+
+: 
+: real matrix tvar_profile(real matrix X, real matrix Y,
+>                          real colvector q, real colvector grid)
+> {
+>     real matrix U, E0, E1, R0, R1, P
+>     real colvector lo, hi
+>     real scalar i, n, n0, n1, ld0, lrh, lrm
+>     n = rows(X)
+>     U = tvar_resid(X,Y)
+>     ld0 = tvar_ldet(quadcross(U,U)/n)
+>     P = J(rows(grid),3,.)
+>     for (i=1; i<=rows(grid); i++) {
+>         lo = selectindex(q:<=grid[i])
+>         hi = selectindex(q:> grid[i])
+>         n0 = rows(lo)
+>         n1 = rows(hi)
+>         if (n0<=cols(X) | n1<=cols(X)) continue
+>         if (rank(X[lo,.])<cols(X) | rank(X[hi,.])<cols(X)) continue
+>         E0 = tvar_resid(X[lo,.],Y[lo,.])
+>         E1 = tvar_resid(X[hi,.],Y[hi,.])
+>         R0 = quadcross(E0,E0)
+>         R1 = quadcross(E1,E1)
+>         lrh = n*ld0 - n0*tvar_ldet(R0/n0)-n1*tvar_ldet(R1/n1)
+>         lrm = n*(ld0-tvar_ldet((R0+R1)/n))
+>         P[i,.] = (grid[i],lrh,lrm)
+>     }
+>     P = select(P,(P[.,2]:<.):&(P[.,3]:<.))
+>     if (rows(P)==0) _error(3498)
+>     return(P)
+> }
+
+: 
+: real rowvector tvar_functionals(real colvector lr)
+> {
+>     real scalar mx
+>     mx = max(lr)
+>     return((mx,mean(lr),ln(mean(exp(.5*(lr:-mx))))+.5*mx))
+> }
+
+: 
+: Y = st_data(.,tokens(st_global("YLIST")),st_local("sample"))
+
+: X = st_data(.,tokens(st_local("laglist")),st_local("sample"))
+
+: X = (J(rows(X),1,1),X)
+
+: q = st_data(.,st_local("q"),st_local("sample"))
+
+: n = rows(Y)
+
+: k = cols(Y)
+
+: assert(rank(X)==cols(X))
+
+: grid = tvar_grid(q,cols(X),strtoreal(st_global("PI")))
+
+: PROFILE = tvar_profile(X,Y,q,grid)
+
+: imax = selectindex(PROFILE[.,2]:==max(PROFILE[.,2]))
+
+: G = PROFILE[imax[1],1]
+
+: grid = PROFILE[.,1]
+
+: st_numscalar("balke_threshold",G)
+
+: st_numscalar("balke_sup_hetero",max(PROFILE[.,2]))
+
+: end
+-------------------------------------------------------------------------------
+
+. display as text "Estimated threshold: " as result %12.8f balke_threshold
+Estimated threshold:   0.46999932
+
+. display as text "Heteroskedastic SupLR: " as result %12.6f balke_sup_hetero
+Heteroskedastic SupLR:   271.400767
+
+. 
+. **# 4. Fixed-regressor wild bootstrap under common covariance
+. * One common Gaussian multiplier per date preserves dependence
+. * across equations. The lagged regressors and grid remain fixed.
+. * Each replication is estimated against its own linear null.
+. mata:
+------------------------------------------------- mata (type end to exit) -----
+: U = tvar_resid(X,Y)
+
+: observed = tvar_functionals(PROFILE[.,3])
+
+: nb = strtoreal(st_global("NBOOT"))
+
+: bootstats = J(nb,3,.)
+
+: for (b=1; b<=nb; b++) {
+>     Z = U :* rnormal(n,1,0,1)
+>     PB = tvar_profile(X,Z,q,grid)
+>     assert(rows(PB)==rows(PROFILE))
+>     bootstats[b,.] = tvar_functionals(PB[.,3])
+> }
+
+: pv = mean(bootstats:>observed)
+
+: st_matrix("balke_test",(observed\pv)')
+
+: end
+-------------------------------------------------------------------------------
+
+. matrix rownames balke_test = Sup Avg Exp
+
+. matrix colnames balke_test = Statistic P_value
+
+. matlist balke_test, format(%10.4f)
+
+             |  Statistic     P_value 
+-------------+-----------------------
+         Sup |   164.9322      0.2640 
+         Avg |   122.3309      0.1320 
+         Exp |    79.3415      0.2540 
+
+. 
+. **# 5. Export the likelihood-ratio profile
+. clear
+
+. mata:
+------------------------------------------------- mata (type end to exit) -----
+: st_addobs(rows(PROFILE))
+
+: st_store(.,st_addvar("double",("threshold","LR_hetero","LR_homo")),PROFILE)
+
+: end
+-------------------------------------------------------------------------------
+
+. sort threshold
+
+. export delimited using "outputs/LR_Profile.csv", replace
+file outputs/LR_Profile.csv saved
+
+. twoway (line LR_hetero threshold, lcolor(black) lwidth(medthick)) ///
+>        (line LR_homo threshold, lcolor(black) lpattern(dash)), ///
+>        title("Likelihood-ratio profile") xtitle("Threshold") ///
+>        ytitle("Likelihood ratio") xline(`=balke_threshold', lcolor(gs8)) ///
+>        legend(order(1 "Regime-specific covariance" 2 "Common covariance")) //
+> /
+>        graphregion(color(white)) plotregion(color(white) lcolor(black))
+
+. graph export "outputs/LR_Profile.pdf", replace
+file outputs/LR_Profile.pdf saved as PDF format
+
+. graph export "outputs/LR_Profile.png", width(2400) replace
+file outputs/LR_Profile.png saved as PNG format
+
+. log close
+      name:  <unnamed>
+       log:  C:\Users\jamel\Dropbox\Documents\blog-data\2025-blog\Threshold_VAR
+> \Balke_TVAR_2026\outputs/Balke_TVAR_Part1.log
+  log type:  text
+ closed on:  25 Dec 2026, 20:17:47
+-------------------------------------------------------------------------------
+
+. 
+end of do-file
