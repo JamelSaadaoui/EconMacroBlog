@@ -1,0 +1,905 @@
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+      name:  lp_jae
+       log:  C:\Users\jamel\Downloads\LP_IPW_Stata_JAE_Public_v5\code\../outputs/JST/log_change/Figure_07.log
+  log type:  text
+ opened on:  31 Dec 2026, 11:50:24
+
+. if "`jst'" != "" use "`jst'", clear
+
+. else use "`root'/data/$lp_file", clear
+
+. 
+. **# 2.2. Protect the original names
+. * A user column might already be called y, p or a. The temporary names
+. * below avoid collisions. They last only for this do-file.
+. * Keep the settings in Section 1 unchanged for the next do-file.
+. local lp_id     "$lp_id"
+
+. local lp_time   "$lp_time"
+
+. local lp_y      "$lp_y"
+
+. local lp_d      "$lp_d"
+
+. local lp_ps     "$lp_ps"
+
+. local lp_x      "$lp_x"
+
+. local lp_other  "$lp_other"
+
+. 
+. if $lp_example == 0 {
+.     * Use temporary column names to avoid conflicts with the input data.
+.     display as text "Panel   $lp_id    Time   $lp_time"
+Panel   ifs    Time   year
+.     display as text "Outcome   $lp_y    Treatment   $lp_d"
+Outcome   rgdpmad    Treatment   crisisJST
+.     display as text "Logit controls   $lp_ps"
+Logit controls   gr_l1 inf_l1 credit_l1 inv_l1 ca_l1
+.     display as text "LP controls   $lp_x $lp_other"
+LP controls   gr_l1 inf_l1 credit_l1 inv_l1 ca_l1 
+.     local vars "$lp_id $lp_time $lp_y $lp_d $lp_ps $lp_x $lp_other"
+.     local vars : list uniq vars
+.     local names
+.     keep `vars'
+.     foreach v of local vars {
+  2.         confirm numeric variable `v'
+  3.         tempvar copy
+  4.         rename `v' `copy'
+  5.         local names `names' `copy'
+  6.     }
+.     foreach m in lp_id lp_time lp_y lp_d lp_ps lp_x lp_other {
+  2.         local mapped
+  3.         foreach v of global `m' {
+  4.             local k : list posof "`v'" in vars
+  5.             local column : word `k' of `names'
+  6.             local mapped `mapped' `column'
+  7.         }
+  8.         local `m' "`mapped'"
+  9.     }
+. }
+
+. 
+. **# 2.3. Reconstruct the reform panel only for the JAE application
+. * JST and custom panels skip this block and continue at Section 3.
+. * Use the original measurement window and lag definitions here.
+. if $lp_example == 1 {
+.     encode country, generate(identifier)
+.     xtset identifier year
+.     gen gdppc = rgdpna / pop
+.     gen dly = ln(gdppc / L.gdppc)
+.     by identifier: gen ly = sum(dly) if inrange(year,1983,2013)
+.     replace ly = . if year < 1985 | missing(dly)
+.     gen ldly  = L.dly
+.     gen l2dly = L2.dly
+.     gen l3dly = L3.dly
+. 
+.     * The original gap uses the HP trend of log aggregate GDP.
+.     gen logy = ln(rgdpna)
+.     tsfilter hp cycle = logy, smooth(100) trend(trend)
+.     gen outpg = 100 * (logy - trend) / trend
+.     gen ckgdp = rkna / rgdpna
+.     gen gcf_gdp = ln(ckgdp / L.ckgdp)
+.     gen g_hc = hc / L.hc - 1
+. 
+.     * The outcome is real GDP per person. The two event indicators
+.     * combine sectoral reforms, so a year with multiple reforms counts once.
+.     gen prod_ref = Electricity==1 | Gas==1 | Telecommunications==1 ///
+>         | PostalServices==1 | RailTransport==1 | AirTransport==1 ///
+>         | RoadTransport==1
+.     gen lab_ref = EPLregularworkers==1 | EPLtemporaryworkers==1 ///
+>         | Unemploymentbenefitsoverall==1 | Unemploymentbenefitsreplaceme==1 ///
+>         | Unemploymentbenefitsduration==1
+.     foreach v in prod_ref lab_ref {
+  2.         replace `v' = . if year < 1970 | (country=="Czech Republic" & year<1990)
+  3.     }
+. 
+.     * Preserve the fiscal regime and duration coding in dataset_jae.do.
+.     local b Cyclicallyadjustedgovernmentp
+.     replace BP_adj_exp =  1 if D.`b' > 0 & L.BP_adj_exp ==  1
+.     replace BP_adj_exp = -1 if D.`b' < 0 & L.BP_adj_exp == -1
+.     replace BP_adj_exp = 0 if missing(BP_adj_exp)
+.     replace BP_adj_exp = . if missing(`b')
+.     gen adj = BP_adj_exp ==  1 if !missing(BP_adj_exp)
+.     gen exp = BP_adj_exp == -1 if !missing(BP_adj_exp)
+.     gen any_elec = exelec + legelec
+.     replace any_elec = 1 if any_elec == 2
+. 
+.     forvalues j = 1/6 {
+  2.         replace ngov`j'seat = . if ngov`j'seat == 0
+  3.         gen score`j' = ngov`j'seat * ngov`j'rlc
+  4.         replace score`j' = 0 if missing(score`j')
+  5.     }
+.     egen ideol_gov = rowtotal(score1-score6)
+.     replace ideol_gov = ideol_gov / nnum_gov_seats
+.     forvalues j = 1/6 {
+  2.         gen dist`j' = (ngov`j'seat / nnum_gov_seats) ///
+>             * (ngov`j'rlc - ideol_gov)^2
+  3.     }
+.     egen polfrag = rowtotal(dist1-dist6)
+.     replace polfrag = . if missing(ngov1rlc) & missing(ngov2rlc) ///
+>         & missing(ngov3rlc) & missing(ngov4rlc) & missing(ngov5rlc) ///
+>         & missing(ngov6rlc)
+.     sort country year
+.     * Preserve the original duration reset rule and its polynomial terms.
+.     * For another event, check whether a timing variable uses data from t.
+.     gen t_l = 0
+.     by country: replace t_l = cond((lab_ref==0 & lab_ref[_n-1]==1) ///
+>         | missing(lab_ref[_n-1]), 1, t_l[_n-1]+1)
+.     replace t_l = . if missing(lab_ref)
+.     replace t_l = 0 if missing(t_l[_n-1]) & lab_ref==1
+.     gen t2_l = t_l^2
+.     gen t3_l = t_l^3
+. }
+
+. 
+. **# 3. Estimate one probability of treatment for each panel observation
+. isid `lp_id' `lp_time'
+
+. xtset `lp_id' `lp_time'
+
+Panel variable: __000000 (strongly balanced)
+ Time variable: __000001, 1870 to 2020
+         Delta: 1 unit
+
+. assert `lp_id'>=0 & `lp_id'==floor(`lp_id')
+
+. assert $lp_horizon>=1 & $lp_horizon==floor($lp_horizon)
+
+. assert $lp_lags>=0 & $lp_lags==floor($lp_lags) & inlist($lp_leads,0,1)
+
+. assert inlist(`lp_d',0,1) if !missing(`lp_d')
+
+. 
+. **# 3.1. Fit the logit once, before choosing a horizon
+. * Inspect the log for units with perfect prediction. e(sample) excludes
+. * those rows and observations missing a required variable.
+. logit `lp_d' `lp_ps' i.`lp_id', nolog
+
+Logistic regression                                     Number of obs =  2,172
+                                                        LR chi2(22)   =  50.71
+                                                        Prob > chi2   = 0.0005
+Log likelihood = -273.67336                             Pseudo R2     = 0.0848
+
+------------------------------------------------------------------------------
+    __000003 | Coefficient  Std. err.      z    P>|z|     [95% conf. interval]
+-------------+----------------------------------------------------------------
+    __000004 |   3.703241   3.251371     1.14   0.255    -2.669329    10.07581
+    __000005 |  -.1153164   1.691308    -0.07   0.946     -3.43022    3.199587
+    __000006 |   16.16724    3.37707     4.79   0.000     9.548303    22.78617
+    __000007 |  -3.109904   2.453943    -1.27   0.205    -7.919545    1.699736
+    __000008 |  -8.894728   3.432563    -2.59   0.010    -15.62243   -2.167028
+             |
+    __000000 |
+        112  |  -.3253693   .6894256    -0.47   0.637    -1.676619     1.02588
+        124  |   .0949044    .659516     0.14   0.886    -1.197723    1.387532
+        128  |  -.4145369   .6660074    -0.62   0.534    -1.719887    .8908136
+        132  |  -.4971347   .8606096    -0.58   0.563    -2.183898    1.189629
+        134  |   .0207628   .6556254     0.03   0.975    -1.264239    1.305765
+        136  |   .4376522   .5790049     0.76   0.450    -.6971765    1.572481
+        138  |  -1.285936   1.111195    -1.16   0.247    -3.463838    .8919662
+        142  |  -.5066972    .729381    -0.69   0.487    -1.936258    .9228634
+        144  |  -.0026204   .6225407    -0.00   0.997    -1.222778    1.217537
+        146  |   .1409564    .879344     0.16   0.873    -1.582526    1.864439
+        156  |  -2.032266   1.115123    -1.82   0.068    -4.217868    .1533355
+        158  |   .2248174   .6332173     0.36   0.723    -1.016266    1.465901
+        172  |  -.4410825   .6630233    -0.67   0.506    -1.740584    .8584193
+        178  |  -1.806733    1.16877    -1.55   0.122     -4.09748    .4840148
+        182  |  -1.489463   1.156709    -1.29   0.198    -3.756572    .7776448
+        184  |  -.5857897   .7996693    -0.73   0.464    -2.153113    .9815332
+        193  |  -1.401128   .8662705    -1.62   0.106    -3.098987    .2967307
+             |
+       _cons |  -2.962696   .6067353    -4.88   0.000    -4.151876   -1.773517
+------------------------------------------------------------------------------
+
+. assert e(converged)
+
+. predict p if e(sample), pr
+(546 missing values generated)
+
+. assert p>0 & p<1 if !missing(p)
+
+. 
+. **# 3.2. Invert the probability of the decision actually observed
+. * For p = 0.20, an event receives weight 5. A non-event receives 1.25.
+. * The next table helps identify very large weights in either group.
+. gen a = `lp_d'
+(50 missing values generated)
+
+. gen invwt = a/p + (1-a)/(1-p)
+(546 missing values generated)
+
+. tabstat p invwt, by(a) statistics(n min p50 max)
+
+Summary statistics: N, Min, p50, Max
+Group variable: a 
+
+       a |         p     invwt
+---------+--------------------
+       0 |      2105      2105
+         |  .0000193  1.000019
+         |  .0233925  1.023953
+         |  .4307605   1.75673
+---------+--------------------
+       1 |        67        67
+         |  .0036186  1.584135
+         |  .0446492  22.39681
+         |  .6312595  276.3491
+---------+--------------------
+   Total |      2172      2172
+         |  .0000193  1.000019
+         |  .0237806  1.024658
+         |  .6312595  276.3491
+------------------------------
+
+. 
+. **# 4. Set the dependent variable before the within-country transformation
+. * Changing lp_target does not alter treatment, predictors or the JAE mask.
+. * With log changes, the plotted response multiplies the estimate by 100.
+. * With change or level, the graph uses the units supplied in Section 1.
+. global lp_scale 1
+
+. global lp_unit "$lp_units"
+
+. if "$lp_target" == "log_change" {
+.     global lp_scale 100
+.     global lp_unit "100 x log change"
+.     if $lp_example == 0 {
+.         assert `lp_y' > 0 if !missing(`lp_y')
+.         gen double log_outcome = ln(`lp_y')
+(52 missing values generated)
+.         local lp_y "log_outcome"
+.     }
+. }
+
+. else {
+.     set type double
+.     if $lp_example == 1 {
+.         gen double real_level = rgdpna/pop if !missing(ly)
+.         local lp_y "real_level"
+.     }
+.     if "$lp_target" == "level" global lp_unit "Level ($lp_units)"
+.     if "$lp_target" == "change" global lp_unit "Change ($lp_units)"
+. }
+
+. display as text "Outcome mode = $lp_target. Graph units = $lp_unit"
+Outcome mode = log_change. Graph units = 100 x log change
+
+. forvalues h = 1/$lp_horizon {
+  2.     if "$lp_target"=="level" gen lp_y`h' = F`h'.`lp_y'
+  3.     else gen lp_y`h' = F`h'.`lp_y' - `lp_y'
+  4.     if $lp_example == 1 replace lp_y`h' = . if missing(ly,F`h'.ly)
+  5. }
+(70 missing values generated)
+(88 missing values generated)
+(106 missing values generated)
+(124 missing values generated)
+(142 missing values generated)
+
+. 
+. **# 4.1. Choose the observations used to compute country averages
+. * The JAE rule below uses its preliminary one-year regression.
+. * For JST and custom panels the logit sample defines the country means.
+. * The usable LP sample can shrink as later outcomes become unavailable.
+. * The published labour script fixes this mask at the one-year horizon.
+. if $lp_example == 1 {
+.     quietly regress lp_y1 lab_ref Outputgap dly ldly gcf_gdp g_hc
+.     gen byte centre = e(sample)
+. }
+
+. else {
+.     gen byte centre = !missing(p)
+. }
+
+. 
+. **# 4.2. Subtract country means from the selected controls
+. * The two regressions use the same centred controls. The treatment
+. * history enters in its original units. Leads are optional.
+. local xfe
+
+. foreach x of local lp_x {
+  2.     tempvar avg dev
+  3.     bysort `lp_id': egen `avg' = mean(`x') if centre
+  4.     gen `dev' = `x' - `avg' if centre
+  5.     local xfe `xfe' `dev'
+  6. }
+(546 missing values generated)
+(546 missing values generated)
+(546 missing values generated)
+(546 missing values generated)
+(546 missing values generated)
+(546 missing values generated)
+(546 missing values generated)
+(546 missing values generated)
+(546 missing values generated)
+(546 missing values generated)
+
+. local lags
+
+. if $lp_lags > 0 local lags "L(1/$lp_lags).`lp_d'"
+
+. 
+. 
+. 
+. 
+. 
+. * Save the original outcome specification for the JST benchmark.
+. local original_lags `lags'
+
+. local original_leads $lp_leads
+
+. 
+. * Separate JST native illustration: no future crisis leads, and retain
+. * only lag 3 and lag 5 (lags 1, 2 and 4 have no treated-group variation).
+. if "`jst'" != "" {
+.     global lp_leads 0
+.     local lags "L3.`lp_d' L5.`lp_d'"
+. }
+
+. 
+. **# 5. Compare the archive estimator with Stata's native teffects
+. * Use the same horizon outcomes, country centring and LP controls.
+. * The archive uses one logit before the horizon loop. teffects refits
+. * its treatment model on the LP sample at each horizon.
+. * Use Stata's documented default overlap tolerance for the native comparison.
+. * Define a separate common sample; never change the archive benchmark.
+. local tolerance 1e-5
+
+. quietly tsrevar `lp_ps'
+
+. local psvars `r(varlist)'
+
+. 
+. tempname results B V
+
+. tempfile estimates
+
+. postfile `results' int h long(N treated Ncommon treated_common N_original) ///
+>     double(archive archive_common archive_original ipwra manual_h se_ipwra) ///
+>     int(rc_strict rc_ipwra) ///
+>     using "`estimates'", replace
+(file C:\Users\jamel\AppData\Local\Temp\ST_5de0_06af_000002.tmp not found)
+
+. 
+. forvalues h = 1/$lp_horizon {
+  2.     bysort `lp_id': egen avg_y = mean(lp_y`h') if centre
+  3.     gen y = lp_y`h' - avg_y if centre
+  4.     sort `lp_id' `lp_time'
+  5.     local leads
+  6.     if $lp_leads == 1 local leads "F(1/`h').`lp_d'"
+  7.     quietly tsrevar `xfe' `lags' `leads' `lp_other'
+  8.     local xvars `r(varlist)'
+  9. 
+.     * JST: reproduce the original Figure 4 point estimate before using
+.     * the simplified specification for the native comparison.
+.     local archive_original = .
+ 10.     local N_original = .
+ 11.     if "`jst'" != "" {
+ 12.         local original_future
+ 13.         if `original_leads' == 1 local original_future "F(1/`h').`lp_d'"
+ 14.         forvalues d = 0/1 {
+ 15.             quietly regress y `xfe' `original_lags' `original_future' ///
+>                 `lp_other' [pweight=invwt] if a == `d', ///
+>                 vce(cluster `lp_id')
+ 16.             predict orig`d', xb
+ 17.         }
+ 18.         gen orig_iptw = (2*a-1) * y * invwt
+ 19.         gen orig_diff = -(a-p)*orig1/p - (a-p)*orig0/(1-p)
+ 20.         gen orig_score = orig_iptw + orig_diff
+ 21.         quietly summarize orig_score, meanonly
+ 22.         local archive_original = r(mean)
+ 23.         local N_original = r(N)
+ 24.         drop orig0 orig1 orig_iptw orig_diff orig_score
+ 25.     }
+ 26. 
+.     **# 5.1. Reproduce the archive's original estimator
+.     forvalues d = 0/1 {
+ 27.         quietly regress y `xvars' [pweight=invwt] if a == `d', ///
+>             vce(cluster `lp_id')
+ 28.         predict mu`d', xb
+ 29.     }
+ 30.     gen iptw   = (2*a-1) * y * invwt
+ 31.     gen mdiff1 = -(a-p)*mu1/p - (a-p)*mu0/(1-p)
+ 32.     gen dr1    = iptw + mdiff1
+ 33.     gen byte eligible = !missing(dr1)
+ 34.     quietly summarize dr1 if eligible, meanonly
+ 35.     local archive = r(mean)
+ 36.     local N = r(N)
+ 37.     if "`jst'" == "" {
+ 38.         local archive_original = `archive'
+ 39.         local N_original = `N'
+ 40.     }
+ 41.     quietly count if eligible & a == 1
+ 42.     local treated = r(N)
+ 43.     display as text "Horizon `h': archive N = `N', treated = `treated'"
+ 44. 
+.     **# 5.2. Check the original sample, then define common support
+.     * Stata refuses completely determined treatment observations.
+.     * Do not change the original result. Log the native attempt.
+.     local rc_strict = .
+ 45.     if "`jst'" == "" {
+ 46.         capture noisily teffects ipwra (y `xvars') ///
+>             (a `psvars' i.`lp_id', logit) if eligible, ///
+>             ate vce(cluster `lp_id') pstolerance(`tolerance') iterate(100)
+ 47.         local rc_strict = _rc
+ 48.         }
+ 49.     * Iteratively refit on the surviving horizon sample. Stata's
+.     * default overlap tolerance defines the comparison sample.
+.     * Exclude perfect predictions and extreme scores; do not clip.
+.     gen byte matched = eligible
+ 50.     local stable 0
+ 51.     forvalues pass = 1/20 {
+ 52.         quietly logit a `psvars' i.`lp_id' if matched, nolog
+ 53.         quietly count if matched & !e(sample)
+ 54.         local separated = r(N)
+ 55.         quietly replace matched = 0 if matched & !e(sample)
+ 56.         predict double p_h if e(sample), pr
+ 57.         quietly count if matched & ///
+>             (p_h < `tolerance' | p_h > 1-`tolerance')
+ 58.         local extreme = r(N)
+ 59.         display as text "Support pass `pass': separated=`separated', extreme=`extreme'"
+ 60.         if `separated' == 0 & `extreme' == 0 {
+ 61.             local stable 1
+ 62.             continue, break
+ 63.         }
+ 64.         quietly replace matched = 0 if matched & ///
+>             (p_h < `tolerance' | p_h > 1-`tolerance')
+ 65.         drop p_h
+ 66.     }
+ 67.     assert `stable' == 1
+ 68.     quietly count if matched
+ 69.     local Ncommon = r(N)
+ 70.     quietly count if matched & a == 1
+ 71.     local treated_common = r(N)
+ 72.     display as text "Common h = `h': N = `Ncommon', treated = `treated_common'"
+ 73.     * For comparability, refit the original fixed-score outcome models
+.     * on exactly the common sample, retaining the original centring.
+.     forvalues d = 0/1 {
+ 74.         quietly regress y `xvars' [pweight=invwt] ///
+>             if matched & a == `d'
+ 75.         predict double ac`d', xb
+ 76.     }
+ 77.     gen double score_common = ac1-ac0 + a*(y-ac1)/p ///
+>         - (1-a)*(y-ac0)/(1-p) if matched
+ 78.     quietly summarize score_common if matched, meanonly
+ 79.     local archive_common = r(mean)
+ 80.     * Refit the manual outcome regressions at the new horizon score.
+.     gen double w_h = a/p_h + (1-a)/(1-p_h) if matched
+ 81.     forvalues d = 0/1 {
+ 82.         quietly regress y `xvars' [pweight=w_h] ///
+>             if matched & a == `d'
+ 83.         predict double mh`d', xb
+ 84.     }
+ 85.     gen double score_h = mh1-mh0 + a*(y-mh1)/p_h ///
+>         - (1-a)*(y-mh0)/(1-p_h) if matched
+ 86.     quietly summarize score_h if matched, meanonly
+ 87.     local manual_h = r(mean)
+ 88. 
+.     **# 5.3. Native IPWRA on the common sample
+.     * The command fits a horizon-specific logit and two weighted
+.     * outcome models. VCE(cluster) gives country-clustered SEs.
+.     * IPWRA: inverse probability weighted outcome regressions
+.     teffects ipwra (y `xvars') ///
+>         (a `psvars' i.`lp_id', logit) if matched, ///
+>         ate vce(cluster `lp_id') pstolerance(`tolerance') iterate(100)
+ 89.     assert e(converged)
+ 90.     assert e(sample) == matched
+ 91.     matrix `B' = e(b)
+ 92.     matrix `V' = e(V)
+ 93.     local b_ipwra = `B'[1,1]
+ 94.     local se_ipwra = sqrt(`V'[1,1])
+ 95.     local rc_ipwra = 0
+ 96. 
+.     drop matched p_h w_h ac0 ac1 mh0 mh1 score_common score_h
+ 97.     post `results' (`h') (`N') (`treated') ///
+>         (`Ncommon') (`treated_common') (`N_original') ///
+>         (`archive') (`archive_common') (`archive_original') (`b_ipwra') ///
+>         (`manual_h') (`se_ipwra') (`rc_strict') (`rc_ipwra')
+ 98.     drop avg_y y mu0 mu1 iptw mdiff1 dr1 eligible
+ 99. }
+(546 missing values generated)
+(563 missing values generated)
+(582 missing values generated)
+(582 missing values generated)
+(563 missing values generated)
+(582 missing values generated)
+(582 missing values generated)
+(565 missing values generated)
+(565 missing values generated)
+(563 missing values generated)
+(565 missing values generated)
+(582 missing values generated)
+Horizon 1: archive N = 2136, treated = 65
+(582 missing values generated)
+Support pass 1: separated=0, extreme=0
+Common h = 1: N = 2136, treated = 65
+(565 missing values generated)
+(565 missing values generated)
+(582 missing values generated)
+(582 missing values generated)
+(565 missing values generated)
+(565 missing values generated)
+(582 missing values generated)
+
+Iteration 0:  EE criterion = 1.246e-15  
+Iteration 1:  EE criterion = 8.174e-26  
+
+Treatment-effects estimation                    Number of obs     =      2,136
+Estimator      : IPW regression adjustment
+Outcome model  : linear
+Treatment model: logit
+                              (Std. err. adjusted for 18 clusters in __000000)
+------------------------------------------------------------------------------
+             |               Robust
+           y | Coefficient  std. err.      z    P>|z|     [95% conf. interval]
+-------------+----------------------------------------------------------------
+ATE          |
+           a |
+   (1 vs 0)  |  -.0347654   .0051653    -6.73   0.000    -.0448892   -.0246417
+-------------+----------------------------------------------------------------
+POmean       |
+           a |
+          0  |   .0009096   .0001844     4.93   0.000     .0005481    .0012711
+------------------------------------------------------------------------------
+(546 missing values generated)
+(580 missing values generated)
+(599 missing values generated)
+(599 missing values generated)
+(580 missing values generated)
+(599 missing values generated)
+(599 missing values generated)
+(565 missing values generated)
+(565 missing values generated)
+(580 missing values generated)
+(565 missing values generated)
+(599 missing values generated)
+Horizon 2: archive N = 2119, treated = 65
+(599 missing values generated)
+Support pass 1: separated=0, extreme=0
+Common h = 2: N = 2119, treated = 65
+(565 missing values generated)
+(565 missing values generated)
+(599 missing values generated)
+(599 missing values generated)
+(565 missing values generated)
+(565 missing values generated)
+(599 missing values generated)
+
+Iteration 0:  EE criterion = 1.068e-15  
+Iteration 1:  EE criterion = 3.945e-26  
+
+Treatment-effects estimation                    Number of obs     =      2,119
+Estimator      : IPW regression adjustment
+Outcome model  : linear
+Treatment model: logit
+                              (Std. err. adjusted for 18 clusters in __000000)
+------------------------------------------------------------------------------
+             |               Robust
+           y | Coefficient  std. err.      z    P>|z|     [95% conf. interval]
+-------------+----------------------------------------------------------------
+ATE          |
+           a |
+   (1 vs 0)  |  -.0456416   .0060253    -7.57   0.000    -.0574509   -.0338322
+-------------+----------------------------------------------------------------
+POmean       |
+           a |
+          0  |   .0012136   .0002113     5.74   0.000     .0007994    .0016278
+------------------------------------------------------------------------------
+(546 missing values generated)
+(598 missing values generated)
+(617 missing values generated)
+(617 missing values generated)
+(598 missing values generated)
+(617 missing values generated)
+(617 missing values generated)
+(565 missing values generated)
+(565 missing values generated)
+(598 missing values generated)
+(565 missing values generated)
+(617 missing values generated)
+Horizon 3: archive N = 2101, treated = 65
+(617 missing values generated)
+Support pass 1: separated=0, extreme=0
+Common h = 3: N = 2101, treated = 65
+(565 missing values generated)
+(565 missing values generated)
+(617 missing values generated)
+(617 missing values generated)
+(565 missing values generated)
+(565 missing values generated)
+(617 missing values generated)
+
+Iteration 0:  EE criterion = 9.056e-16  
+Iteration 1:  EE criterion = 2.753e-26  
+
+Treatment-effects estimation                    Number of obs     =      2,101
+Estimator      : IPW regression adjustment
+Outcome model  : linear
+Treatment model: logit
+                              (Std. err. adjusted for 18 clusters in __000000)
+------------------------------------------------------------------------------
+             |               Robust
+           y | Coefficient  std. err.      z    P>|z|     [95% conf. interval]
+-------------+----------------------------------------------------------------
+ATE          |
+           a |
+   (1 vs 0)  |  -.0461164   .0071586    -6.44   0.000     -.060147   -.0320858
+-------------+----------------------------------------------------------------
+POmean       |
+           a |
+          0  |   .0014498   .0003321     4.37   0.000     .0007988    .0021007
+------------------------------------------------------------------------------
+(546 missing values generated)
+(616 missing values generated)
+(635 missing values generated)
+(635 missing values generated)
+(616 missing values generated)
+(635 missing values generated)
+(635 missing values generated)
+(565 missing values generated)
+(565 missing values generated)
+(616 missing values generated)
+(565 missing values generated)
+(635 missing values generated)
+Horizon 4: archive N = 2083, treated = 65
+(635 missing values generated)
+Support pass 1: separated=0, extreme=0
+Common h = 4: N = 2083, treated = 65
+(565 missing values generated)
+(565 missing values generated)
+(635 missing values generated)
+(635 missing values generated)
+(565 missing values generated)
+(565 missing values generated)
+(635 missing values generated)
+
+Iteration 0:  EE criterion = 8.068e-16  
+Iteration 1:  EE criterion = 2.255e-26  
+
+Treatment-effects estimation                    Number of obs     =      2,083
+Estimator      : IPW regression adjustment
+Outcome model  : linear
+Treatment model: logit
+                              (Std. err. adjusted for 18 clusters in __000000)
+------------------------------------------------------------------------------
+             |               Robust
+           y | Coefficient  std. err.      z    P>|z|     [95% conf. interval]
+-------------+----------------------------------------------------------------
+ATE          |
+           a |
+   (1 vs 0)  |  -.0576047   .0084042    -6.85   0.000    -.0740766   -.0411327
+-------------+----------------------------------------------------------------
+POmean       |
+           a |
+          0  |   .0018596   .0002995     6.21   0.000     .0012727    .0024466
+------------------------------------------------------------------------------
+(546 missing values generated)
+(634 missing values generated)
+(653 missing values generated)
+(653 missing values generated)
+(634 missing values generated)
+(653 missing values generated)
+(653 missing values generated)
+(565 missing values generated)
+(565 missing values generated)
+(634 missing values generated)
+(565 missing values generated)
+(653 missing values generated)
+Horizon 5: archive N = 2065, treated = 65
+(653 missing values generated)
+Support pass 1: separated=0, extreme=0
+Common h = 5: N = 2065, treated = 65
+(565 missing values generated)
+(565 missing values generated)
+(653 missing values generated)
+(653 missing values generated)
+(565 missing values generated)
+(565 missing values generated)
+(653 missing values generated)
+
+Iteration 0:  EE criterion = 6.487e-16  
+Iteration 1:  EE criterion = 2.086e-26  
+
+Treatment-effects estimation                    Number of obs     =      2,065
+Estimator      : IPW regression adjustment
+Outcome model  : linear
+Treatment model: logit
+                              (Std. err. adjusted for 18 clusters in __000000)
+------------------------------------------------------------------------------
+             |               Robust
+           y | Coefficient  std. err.      z    P>|z|     [95% conf. interval]
+-------------+----------------------------------------------------------------
+ATE          |
+           a |
+   (1 vs 0)  |  -.0523287   .0102055    -5.13   0.000    -.0723312   -.0323263
+-------------+----------------------------------------------------------------
+POmean       |
+           a |
+          0  |   .0018561   .0003331     5.57   0.000     .0012032     .002509
+------------------------------------------------------------------------------
+
+. postclose `results'
+
+. 
+. **# 6. Export the response comparison in the original graph units
+. use "`estimates'", clear
+
+. foreach v in archive archive_common archive_original ipwra manual_h {
+  2.     gen double effect_`v' = $lp_scale * `v'
+  3. }
+
+. gen double matched_gap = ipwra - manual_h
+
+. * The same horizon-specific score, sample and inverse-weighted regressions
+. * imply the same point estimate as IPWRA when intercepts are included.
+. assert abs(matched_gap) < 1e-6
+
+. format archive archive_common archive_original ipwra manual_h matched_gap %12.8f
+
+. list h N_original N Ncommon archive_original archive archive_common ipwra manual_h matched_gap, noobs
+
+  +-------------------------------------------------------------------------------------------------------------------+
+  | h   N_orig~l      N   Ncommon   archive_o~l       archive   archive_c~n         ipwra      manual_h   matched_gap |
+  |-------------------------------------------------------------------------------------------------------------------|
+  | 1       2136   2136      2136   -0.03506227   -0.03500553   -0.03500553   -0.03476542   -0.03476542   -0.00000000 |
+  | 2       2119   2119      2119   -0.04674211   -0.04654794   -0.04654794   -0.04564156   -0.04564156   -0.00000000 |
+  | 3       2101   2101      2101   -0.04895649   -0.04714679   -0.04714679   -0.04611641   -0.04611641   -0.00000000 |
+  | 4       2083   2083      2083   -0.05928422   -0.05896624   -0.05896624   -0.05760465   -0.05760465   -0.00000000 |
+  | 5       2065   2065      2065   -0.05389828   -0.05339363   -0.05339363   -0.05232874   -0.05232874   -0.00000000 |
+  +-------------------------------------------------------------------------------------------------------------------+
+
+. list h rc_strict rc_ipwra, noobs
+
+  +-------------------------+
+  | h   rc_str~t   rc_ipwra |
+  |-------------------------|
+  | 1          .          0 |
+  | 2          .          0 |
+  | 3          .          0 |
+  | 4          .          0 |
+  | 5          .          0 |
+  +-------------------------+
+
+. export delimited using "`out'/Figure_07.csv", replace
+file ../outputs/JST/log_change/Figure_07.csv saved
+
+. 
+. graph set window fontface "Palatino Linotype"
+
+. capture graph set print fontface "Palatino Linotype"
+
+. if "`jst'" == "" {
+.     twoway ///
+>         (connected effect_archive h, lcolor("25 62 88") ///
+>             mcolor("25 62 88") msymbol(O) lwidth(medthick)) ///
+>         (connected effect_archive_common h, lcolor(gs7) ///
+>             mcolor(gs7) msymbol(Oh) lpattern(longdash)) ///
+>         (connected effect_ipwra h, lcolor("38 112 90") ///
+>             mcolor("38 112 90") msymbol(T) lpattern(shortdash)), ///
+>         yline(0, lcolor(gs8)) xlabel(1(1)$lp_horizon, labsize(medsmall)) ///
+>         ylabel(, angle(horizontal) grid glcolor(gs14) labsize(medsmall)) ///
+>         xtitle("Horizon ($lp_period)", size(medsmall)) ///
+>         ytitle("$lp_unit", size(medsmall)) ///
+>         title("Local projections: archive and native IPWRA", ///
+>             size(medium) color(black)) ///
+>         subtitle("$lp_label", size(small) color(gs5)) ///
+>         legend(order(1 "Archive AIPW (original)" 2 "Archive (common)" ///
+>             3 "teffects ipwra") rows(1) ///
+>             size(small) region(lcolor(white))) ///
+>         note("The archive fixes the propensity score; IPWRA refits at each horizon." ///
+>              "Common sample: refitted scores in [0.00001, 0.99999], after perfect predictions.", ///
+>              size(small)) ///
+>         graphregion(color(white)) plotregion(color(white)) xsize(8) ysize(5) ///
+>         name(Figure_07, replace)
+.     graph export "`out'/Figure_07.pdf", replace
+.     graph export "`out'/Figure_07.png", width(3600) replace
+.     
+.     }
+
+. 
+. * JST has an additional specification difference. The original curve
+. * retains all crisis lags and future crisis leads; the two simplified
+. * curves omit leads and retain only past crisis lags 3 and 5.
+. if "`jst'" != "" {
+.     * Use the whole response range, including the zero reference line.
+.     * Round the step to a readable 1, 2 or 5 times a power of ten.
+.     local ymin = 0
+.     local ymax = 0
+.     foreach v in effect_archive_original effect_archive_common effect_ipwra {
+  2.         quietly summarize `v', meanonly
+  3.         local ymin = min(`ymin', r(min))
+  4.         local ymax = max(`ymax', r(max))
+  5.     }
+.     local rough = max(1e-10, (`ymax'-`ymin')/6)
+.     local base = 10^floor(log10(`rough'))
+.     local ratio = `rough'/`base'
+.     local step = `base'*cond(`ratio'<=1,1,cond(`ratio'<=2,2, ///
+>         cond(`ratio'<=5,5,10)))
+.     local lower = floor(`ymin'/`step')*`step'
+.     local upper = ceil(`ymax'/`step')*`step'
+.     twoway ///
+>         (connected effect_archive_original h, lcolor("25 62 88") ///
+>             mcolor("25 62 88") msymbol(O) lwidth(medthick)) ///
+>         (connected effect_archive_common h, lcolor(gs7) ///
+>             mcolor(gs7) msymbol(Oh) lpattern(longdash)) ///
+>         (connected effect_ipwra h, lcolor("38 112 90") ///
+>             mcolor("38 112 90") msymbol(T) lpattern(shortdash)), ///
+>         yline(0, lcolor(gs8)) yscale(range(`lower' `upper')) ///
+>         xlabel(1(1)$lp_horizon, labsize(medsmall)) ///
+>         ylabel(`lower'(`step')`upper', angle(horizontal) grid ///
+>             glcolor(gs14) labsize(medsmall)) ///
+>         xtitle("Horizon ($lp_period)", size(medsmall)) ///
+>         ytitle("$lp_unit", size(medsmall)) ///
+>         title("Local projections: archive and native IPWRA", ///
+>             size(medium) color(black)) ///
+>         subtitle("$lp_label", size(small) color(gs5)) ///
+>         legend(order(1 "Archive AIPW (original)" ///
+>             2 "Archive (simplified)" 3 "IPWRA (simplified)") rows(1) ///
+>             size(small) region(lcolor(white))) ///
+>         note("Original: five crisis lags and leads through the horizon." ///
+>              "Simplified: no leads; crisis lags 3 and 5 only." ///
+>              "The archive fixes the propensity score; IPWRA refits at each horizon.", ///
+>              size(small)) ///
+>         graphregion(color(white)) plotregion(color(white)) xsize(8) ysize(5) ///
+>         name(Figure_07_JST, replace)
+.     graph export "`out'/Figure_07.pdf", replace
+file ../outputs/JST/log_change/Figure_07.pdf saved as PDF format
+.     graph export "`out'/Figure_07.png", width(3600) replace
+file ../outputs/JST/log_change/Figure_07.png saved as PNG format
+. }
+
+. 
+. global lp_native_note "Propensity score refitted at each horizon; common support."
+
+. if "`jst'" != "" {
+.     global lp_native_note "JST: no crisis leads; crisis lags 3 and 5 only."
+. }
+
+. 
+. **# 6.2. Native IPWRA response alone, with pointwise confidence intervals
+. * teffects reports country-clustered standard errors in outcome units.
+. * Convert the estimate and interval endpoints to the same graph units.
+. gen double ipwra_low90 = $lp_scale*(ipwra-invnormal(.95)*se_ipwra)
+
+. gen double ipwra_high90 = $lp_scale*(ipwra+invnormal(.95)*se_ipwra)
+
+. gen double ipwra_low95 = $lp_scale*(ipwra-invnormal(.975)*se_ipwra)
+
+. gen double ipwra_high95 = $lp_scale*(ipwra+invnormal(.975)*se_ipwra)
+
+. 
+. twoway ///
+>     (rarea ipwra_low95 ipwra_high95 h, fcolor("229 236 242") ///
+>         lcolor("166 183 198") lpattern(dash) lwidth(thin)) ///
+>     (rarea ipwra_low90 ipwra_high90 h, fcolor("189 213 226") ///
+>         lcolor("93 132 151") lwidth(thin)) ///
+>     (connected effect_ipwra h, lcolor("25 62 88") ///
+>         mcolor("25 62 88") msymbol(O) msize(medium) lwidth(medthick)), ///
+>     yline(0, lcolor(gs7) lpattern(shortdash)) yscale(range(0)) ///
+>     xlabel(1(1)$lp_horizon, labsize(medsmall)) ///
+>     ylabel(, angle(horizontal) grid glcolor(gs14) labsize(medsmall)) ///
+>     xtitle("Horizon ($lp_period)", size(medsmall)) ///
+>     ytitle("$lp_unit", size(medsmall)) ///
+>     title("Local projections using teffects ipwra", size(medium) color(black)) ///
+>     subtitle("$lp_label", size(small) color(gs5)) ///
+>     legend(order(3 "ATE" 2 "90% interval" 1 "95% interval") ///
+>         rows(1) size(small) region(lcolor(white))) ///
+>     note("$lp_native_note" ///
+>          "Pointwise normal intervals; standard errors clustered by panel unit.", ///
+>          size(small) color(gs5)) ///
+>     graphregion(color(white)) plotregion(color(white)) ///
+>     xsize(7.5) ysize(4.5) name(Figure_07_IPWRA, replace)
+
+. graph export "`out'/Figure_07_IPWRA.pdf", replace
+file ../outputs/JST/log_change/Figure_07_IPWRA.pdf saved as PDF format
+
+. graph export "`out'/Figure_07_IPWRA.png", width(3600) replace
+file ../outputs/JST/log_change/Figure_07_IPWRA.png saved as PNG format
+
+. 
+. log close lp_jae
+      name:  lp_jae
+       log:  C:\Users\jamel\Downloads\LP_IPW_Stata_JAE_Public_v5\code\../outputs/JST/log_change/Figure_07.log
+  log type:  text
+ closed on:  31 Dec 2026, 11:50:36
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------

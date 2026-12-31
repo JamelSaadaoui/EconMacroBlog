@@ -1,0 +1,792 @@
+--------------------------------------------------------------------------------------------------------------------
+      name:  lp_jae
+       log:  C:\Users\jamel\Downloads\LP_IPW_Stata_JAE_Public_v5\code\../outputs/log_change/Figure_04.log
+  log type:  text
+ opened on:  31 Dec 2026, 11:33:56
+
+. if "`jst'" != "" use "`jst'", clear
+
+. else use "`root'/data/$lp_file", clear
+
+. 
+. **# 2.2. Protect the original names
+. * A user column might already be called y, p or a. The temporary names
+. * below avoid collisions. They last only for this do-file.
+. * Keep the settings in Section 1 unchanged for the next do-file.
+. local lp_id     "$lp_id"
+
+. local lp_time   "$lp_time"
+
+. local lp_y      "$lp_y"
+
+. local lp_d      "$lp_d"
+
+. local lp_ps     "$lp_ps"
+
+. local lp_x      "$lp_x"
+
+. local lp_other  "$lp_other"
+
+. 
+. if $lp_example == 0 {
+.     * Use temporary column names to avoid conflicts with the input data.
+.     display as text "Panel   $lp_id    Time   $lp_time"
+.     display as text "Outcome   $lp_y    Treatment   $lp_d"
+.     display as text "Logit controls   $lp_ps"
+.     display as text "LP controls   $lp_x $lp_other"
+.     local vars "$lp_id $lp_time $lp_y $lp_d $lp_ps $lp_x $lp_other"
+.     local vars : list uniq vars
+.     local names
+.     keep `vars'
+.     foreach v of local vars {
+  2.         confirm numeric variable `v'
+  3.         tempvar copy
+  4.         rename `v' `copy'
+  5.         local names `names' `copy'
+  6.     }
+.     foreach m in lp_id lp_time lp_y lp_d lp_ps lp_x lp_other {
+  2.         local mapped
+  3.         foreach v of global `m' {
+  4.             local k : list posof "`v'" in vars
+  5.             local column : word `k' of `names'
+  6.             local mapped `mapped' `column'
+  7.         }
+  8.         local `m' "`mapped'"
+  9.     }
+. }
+
+. 
+. **# 2.3. Reconstruct the reform panel only for the JAE application
+. * JST and custom panels skip this block and continue at Section 3.
+. * Use the original measurement window and lag definitions here.
+. if $lp_example == 1 {
+.     encode country, generate(identifier)
+.     xtset identifier year
+
+Panel variable: identifier (strongly balanced)
+ Time variable: year, 1965 to 2017
+         Delta: 1 unit
+.     gen gdppc = rgdpna / pop
+(100 missing values generated)
+.     gen dly = ln(gdppc / L.gdppc)
+(125 missing values generated)
+.     by identifier: gen ly = sum(dly) if inrange(year,1983,2013)
+(550 missing values generated)
+.     replace ly = . if year < 1985 | missing(dly)
+(56 real changes made, 56 to missing)
+.     gen ldly  = L.dly
+(125 missing values generated)
+.     gen l2dly = L2.dly
+(125 missing values generated)
+.     gen l3dly = L3.dly
+(125 missing values generated)
+. 
+.     * The original gap uses the HP trend of log aggregate GDP.
+.     gen logy = ln(rgdpna)
+(100 missing values generated)
+.     tsfilter hp cycle = logy, smooth(100) trend(trend)
+.     gen outpg = 100 * (logy - trend) / trend
+(100 missing values generated)
+.     gen ckgdp = rkna / rgdpna
+(100 missing values generated)
+.     gen gcf_gdp = ln(ckgdp / L.ckgdp)
+(125 missing values generated)
+.     gen g_hc = hc / L.hc - 1
+(125 missing values generated)
+. 
+.     * The outcome is real GDP per person. The two event indicators
+.     * combine sectoral reforms, so a year with multiple reforms counts once.
+.     gen prod_ref = Electricity==1 | Gas==1 | Telecommunications==1 ///
+>         | PostalServices==1 | RailTransport==1 | AirTransport==1 ///
+>         | RoadTransport==1
+.     gen lab_ref = EPLregularworkers==1 | EPLtemporaryworkers==1 ///
+>         | Unemploymentbenefitsoverall==1 | Unemploymentbenefitsreplaceme==1 ///
+>         | Unemploymentbenefitsduration==1
+.     foreach v in prod_ref lab_ref {
+  2.         replace `v' = . if year < 1970 | (country=="Czech Republic" & year<1990)
+  3.     }
+(145 real changes made, 145 to missing)
+(145 real changes made, 145 to missing)
+. 
+.     * Preserve the fiscal regime and duration coding in dataset_jae.do.
+.     local b Cyclicallyadjustedgovernmentp
+.     replace BP_adj_exp =  1 if D.`b' > 0 & L.BP_adj_exp ==  1
+(99 real changes made)
+.     replace BP_adj_exp = -1 if D.`b' < 0 & L.BP_adj_exp == -1
+(74 real changes made)
+.     replace BP_adj_exp = 0 if missing(BP_adj_exp)
+(1,073 real changes made)
+.     replace BP_adj_exp = . if missing(`b')
+(528 real changes made, 528 to missing)
+.     gen adj = BP_adj_exp ==  1 if !missing(BP_adj_exp)
+(528 missing values generated)
+.     gen exp = BP_adj_exp == -1 if !missing(BP_adj_exp)
+(528 missing values generated)
+.     gen any_elec = exelec + legelec
+(300 missing values generated)
+.     replace any_elec = 1 if any_elec == 2
+(22 real changes made)
+. 
+.     forvalues j = 1/6 {
+  2.         replace ngov`j'seat = . if ngov`j'seat == 0
+  3.         gen score`j' = ngov`j'seat * ngov`j'rlc
+  4.         replace score`j' = 0 if missing(score`j')
+  5.     }
+(0 real changes made)
+(268 missing values generated)
+(268 real changes made)
+(0 real changes made)
+(691 missing values generated)
+(691 real changes made)
+(0 real changes made)
+(1,035 missing values generated)
+(1,035 real changes made)
+(0 real changes made)
+(1,181 missing values generated)
+(1,181 real changes made)
+(0 real changes made)
+(1,293 missing values generated)
+(1,293 real changes made)
+(0 real changes made)
+(1,318 missing values generated)
+(1,318 real changes made)
+.     egen ideol_gov = rowtotal(score1-score6)
+.     replace ideol_gov = ideol_gov / nnum_gov_seats
+(1,311 real changes made, 266 to missing)
+.     forvalues j = 1/6 {
+  2.         gen dist`j' = (ngov`j'seat / nnum_gov_seats) ///
+>             * (ngov`j'rlc - ideol_gov)^2
+  3.     }
+(268 missing values generated)
+(691 missing values generated)
+(1,035 missing values generated)
+(1,181 missing values generated)
+(1,293 missing values generated)
+(1,318 missing values generated)
+.     egen polfrag = rowtotal(dist1-dist6)
+.     replace polfrag = . if missing(ngov1rlc) & missing(ngov2rlc) ///
+>         & missing(ngov3rlc) & missing(ngov4rlc) & missing(ngov5rlc) ///
+>         & missing(ngov6rlc)
+(267 real changes made, 267 to missing)
+.     sort country year
+.     * Preserve the original duration reset rule and its polynomial terms.
+.     * For another event, check whether a timing variable uses data from t.
+.     gen t_l = 0
+.     by country: replace t_l = cond((lab_ref==0 & lab_ref[_n-1]==1) ///
+>         | missing(lab_ref[_n-1]), 1, t_l[_n-1]+1)
+(1325 real changes made)
+.     replace t_l = . if missing(lab_ref)
+(145 real changes made, 145 to missing)
+.     replace t_l = 0 if missing(t_l[_n-1]) & lab_ref==1
+(0 real changes made)
+.     gen t2_l = t_l^2
+(145 missing values generated)
+.     gen t3_l = t_l^3
+(145 missing values generated)
+. }
+
+. 
+. **# 3. Estimate one probability of treatment for each panel observation
+. isid `lp_id' `lp_time'
+
+. xtset `lp_id' `lp_time'
+
+Panel variable: identifier (strongly balanced)
+ Time variable: year, 1965 to 2017
+         Delta: 1 unit
+
+. assert `lp_id'>=0 & `lp_id'==floor(`lp_id')
+
+. assert $lp_horizon>=1 & $lp_horizon==floor($lp_horizon)
+
+. assert $lp_lags>=0 & $lp_lags==floor($lp_lags) & inlist($lp_leads,0,1)
+
+. assert inlist(`lp_d',0,1) if !missing(`lp_d')
+
+. 
+. **# 3.1. Fit the logit once, before choosing a horizon
+. * Inspect the log for units with perfect prediction. e(sample) excludes
+. * those rows and observations missing a required variable.
+. logit `lp_d' `lp_ps' i.`lp_id', nolog
+note: 15.identifier != 0 predicts failure perfectly;
+      15.identifier omitted and 6 obs not used.
+
+note: 24.identifier != 0 predicts failure perfectly;
+      24.identifier omitted and 30 obs not used.
+
+
+Logistic regression                                     Number of obs =    591
+                                                        LR chi2(42)   = 120.43
+                                                        Prob > chi2   = 0.0000
+Log likelihood = -158.77818                             Pseudo R2     = 0.2750
+
+------------------------------------------------------------------------------------
+           lab_ref | Coefficient  Std. err.      z    P>|z|     [95% conf. interval]
+-------------------+----------------------------------------------------------------
+             outpg |
+               L1. |   4.066289   1.265707     3.21   0.001     1.585548     6.54703
+                   |
+              ldly |  -31.17983   18.30473    -1.70   0.088    -67.05644    4.696786
+             l2dly |  -2.980845    8.14985    -0.37   0.715    -18.95426    12.99257
+             l3dly |  -1.224797   7.904347    -0.15   0.877    -16.71703    14.26744
+                   |
+          prod_ref |
+               L1. |    .397885   .3282368     1.21   0.225    -.2454474    1.041217
+                   |
+               exp |
+               L1. |  -.2511975   .4823754    -0.52   0.603    -1.196636    .6942408
+                   |
+               adj |
+               L1. |   .5538605   .3920769     1.41   0.158     -.214596    1.322317
+                   |
+  Unemploymentrate |
+               L1. |   .4153182   .1039298     4.00   0.000     .2116196    .6190168
+                   |
+     Inflationrate |
+               L1. |  -.1355425   .0901797    -1.50   0.133    -.3122916    .0412065
+                   |
+           yrsoffc |
+               L1. |  -.2193967   .0700402    -3.13   0.002     -.356673   -.0821204
+                   |
+          any_elec |
+               L1. |    .299053   .3235512     0.92   0.355    -.3350957    .9332018
+                   |
+         ideol_gov |
+               L1. |   .2635589   .2251645     1.17   0.242    -.1777555    .7048733
+                   |
+           polfrag |
+               L1. |  -.2008302   .7074728    -0.28   0.777    -1.587451    1.185791
+                   |
+            sep_te |
+               L1. |   .3105654   .2652649     1.17   0.242    -.2093443    .8304751
+                   |
+            sep_re |
+               L1. |   1.606117   .8774163     1.83   0.067    -.1135877    3.325821
+                   |
+               t_l |   .8469381   .1656236     5.11   0.000     .5223218    1.171554
+              t2_l |  -.0594008    .012675    -4.69   0.000    -.0842433   -.0345583
+              t3_l |    .001277   .0002744     4.65   0.000     .0007392    .0018148
+                   |
+           gcf_gdp |
+               L1. |  -14.33239   18.41899    -0.78   0.436    -50.43294    21.76816
+                   |
+              g_hc |
+               L1. |    191.762   78.78309     2.43   0.015     37.35002     346.174
+                   |
+        identifier |
+          Austria  |  -.8455503   2.306044    -0.37   0.714    -5.365313    3.674212
+          Belgium  |   2.194225    2.74052     0.80   0.423    -3.177096    7.565545
+           Canada  |   5.937762    2.32815     2.55   0.011     1.374672    10.50085
+   Czech Republic  |   4.350637   2.698634     1.61   0.107    -.9385881    9.639862
+          Denmark  |   6.128273   2.305151     2.66   0.008     1.610261    10.64629
+          Finland  |   .7262199    2.61658     0.28   0.781    -4.402182    5.854622
+           France  |   1.586785   2.645301     0.60   0.549     -3.59791     6.77148
+          Germany  |   5.293887   2.487819     2.13   0.033     .4178514    10.16992
+           Greece  |   -2.16946   2.456134    -0.88   0.377    -6.983395    2.644474
+          Iceland  |   6.056405   2.533554     2.39   0.017     1.090731    11.02208
+          Ireland  |   5.123833   2.314382     2.21   0.027     .5877269    9.659938
+            Italy  |   2.844057   2.650914     1.07   0.283    -2.351639    8.039752
+            Japan  |   6.589366    2.27701     2.89   0.004      2.12651    11.05222
+       Luxembourg  |          0  (empty)
+      Netherlands  |   4.429936   2.584054     1.71   0.086    -.6347177     9.49459
+      New Zealand  |   6.917433   2.314467     2.99   0.003      2.38116    11.45371
+           Norway  |   5.966492   2.463442     2.42   0.015     1.138233    10.79475
+         Portugal  |     1.1646   3.416314     0.34   0.733    -5.531253    7.860452
+Republic of Korea  |   3.770229   2.467714     1.53   0.127    -1.066402    8.606861
+            Spain  |   .1847422   3.015494     0.06   0.951    -5.725518    6.095002
+           Sweden  |   4.713093   2.532235     1.86   0.063    -.2499968    9.676184
+      Switzerland  |   6.741016   2.383891     2.83   0.005     2.068676    11.41336
+   United Kingdom  |          0  (empty)
+    United States  |  -16.24838    4.57556    -3.55   0.000    -25.21631   -7.280443
+                   |
+             _cons |    -16.811   3.057063    -5.50   0.000    -22.80273   -10.81926
+------------------------------------------------------------------------------------
+Note: 20 failures and 0 successes completely determined.
+
+. assert e(converged)
+
+. predict p if e(sample), pr
+(734 missing values generated)
+
+. assert p>0 & p<1 if !missing(p)
+
+. 
+. **# 3.2. Invert the probability of the decision actually observed
+. * For p = 0.20, an event receives weight 5. A non-event receives 1.25.
+. * The next table helps identify very large weights in either group.
+. gen a = `lp_d'
+(145 missing values generated)
+
+. gen invwt = a/p + (1-a)/(1-p)
+(734 missing values generated)
+
+. tabstat p invwt, by(a) statistics(n min p50 max)
+
+Summary statistics: N, Min, p50, Max
+Group variable: a 
+
+       a |         p     invwt
+---------+--------------------
+       0 |       519       519
+         |  1.87e-13         1
+         |  .0439083  1.045925
+         |  .6491707  2.850389
+---------+--------------------
+       1 |        72        72
+         |  .0064496  1.219659
+         |  .2751718  3.645047
+         |  .8199011  155.0478
+---------+--------------------
+   Total |       591       591
+         |  1.87e-13         1
+         |  .0624301  1.068895
+         |  .8199011  155.0478
+------------------------------
+
+. 
+. **# 4. Set the dependent variable before the within-country transformation
+. * Changing lp_target does not alter treatment, predictors or the JAE mask.
+. * With log changes, the plotted response multiplies the estimate by 100.
+. * With change or level, the graph uses the units supplied in Section 1.
+. global lp_scale 1
+
+. global lp_unit "$lp_units"
+
+. if "$lp_target" == "log_change" {
+.     global lp_scale 100
+.     global lp_unit "100 x log change"
+.     if $lp_example == 0 {
+.         assert `lp_y' > 0 if !missing(`lp_y')
+.         gen double log_outcome = ln(`lp_y')
+.         local lp_y "log_outcome"
+.     }
+. }
+
+. else {
+.     set type double
+.     if $lp_example == 1 {
+.         gen double real_level = rgdpna/pop if !missing(ly)
+.         local lp_y "real_level"
+.     }
+.     if "$lp_target" == "level" global lp_unit "Level ($lp_units)"
+.     if "$lp_target" == "change" global lp_unit "Change ($lp_units)"
+. }
+
+. display as text "Outcome mode = $lp_target. Graph units = $lp_unit"
+Outcome mode = log_change. Graph units = 100 x log change
+
+. forvalues h = 1/$lp_horizon {
+  2.     if "$lp_target"=="level" gen lp_y`h' = F`h'.`lp_y'
+  3.     else gen lp_y`h' = F`h'.`lp_y' - `lp_y'
+  4.     if $lp_example == 1 replace lp_y`h' = . if missing(ly,F`h'.ly)
+  5. }
+(631 missing values generated)
+(0 real changes made)
+(656 missing values generated)
+(0 real changes made)
+(681 missing values generated)
+(0 real changes made)
+(706 missing values generated)
+(0 real changes made)
+(731 missing values generated)
+(0 real changes made)
+
+. 
+. **# 4.1. Choose the observations used to compute country averages
+. * The JAE rule below uses its preliminary one-year regression.
+. * For JST and custom panels the logit sample defines the country means.
+. * The usable LP sample can shrink as later outcomes become unavailable.
+. * The published labour script fixes this mask at the one-year horizon.
+. if $lp_example == 1 {
+.     quietly regress lp_y1 lab_ref Outputgap dly ldly gcf_gdp g_hc
+.     gen byte centre = e(sample)
+. }
+
+. else {
+.     gen byte centre = !missing(p)
+. }
+
+. 
+. **# 4.2. Subtract country means from the selected controls
+. * The two regressions use the same centred controls. The treatment
+. * history enters in its original units. Leads are optional.
+. local xfe
+
+. foreach x of local lp_x {
+  2.     tempvar avg dev
+  3.     bysort `lp_id': egen `avg' = mean(`x') if centre
+  4.     gen `dev' = `x' - `avg' if centre
+  5.     local xfe `xfe' `dev'
+  6. }
+(647 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+
+. local lags
+
+. if $lp_lags > 0 local lags "L(1/$lp_lags).`lp_d'"
+
+. 
+. **# 5. Fit two projections and calculate the augmented score
+. * diff   = predicted outcome with treatment minus that without treatment.
+. * m_diff = mean predicted difference over ALL usable country-years.
+. * dr1    = predicted difference plus a signed weighted prediction error.
+. * ate    = average treatment effect estimate, the sample mean of dr1.
+. tempname results
+
+. tempfile estimates
+
+. postfile `results' int h long(N treated) ///
+>     double(ate se m_diff max_w ipw augmentation) ///
+>     using "`estimates'", replace
+(file C:\Users\jamel\AppData\Local\Temp\ST_5de0_06af_000001.tmp not found)
+
+. 
+. forvalues h = 1/$lp_horizon {
+  2.     bysort `lp_id': egen avg_y = mean(lp_y`h') if centre
+  3.     gen y = lp_y`h' - avg_y if centre
+  4.     sort `lp_id' `lp_time'
+  5.     local leads
+  6.     if $lp_leads == 1 local leads "F(1/`h').`lp_d'"
+  7. 
+. **# 5.1. Estimate the two paths at horizon h
+.     * d = 0 uses years without a new event. d = 1 uses event years.
+.     * With the US in 2007, the JST five-year outcome ends in 2012.
+.     * Fit within a group, then predict for every eligible row.
+.     * Restricting predict to the group would lose one potential path.
+.     forvalues d = 0/1 {
+  8.         quietly regress y `xfe' `lags' `leads' `lp_other' ///
+>             [pweight=invwt] if a == `d', vce(cluster `lp_id')
+  9.         if "`jst'" != "" & $lp_leads == 1 {
+ 10.             * Show which lead indicators vary on this arm's fit sample.
+.             * A zero count explains an omitted coefficient in this arm.
+.             forvalues j = 1/`h' {
+ 11.                 quietly count if e(sample) & F`j'.`lp_d' == 1
+ 12.                 display "JST h=`h' group=`d' lead=`j' onsets=" r(N)
+ 13.             }
+ 14.         }
+ 15.         predict mu`d', xb
+ 16.     }
+ 17. 
+. **# 5.2. Construct the contribution of one country-year
+.     * iptw uses the observed outcome. mdiff1 adds the prediction terms.
+.     * The second expression below checks the signs on the residuals.
+.     * Same algebra and storage precision as the JAE labour market script.
+.     gen iptw   = (2*a-1) * y * invwt
+ 18.     gen mdiff1 = -(a-p)*mu1/p - (a-p)*mu0/(1-p)
+ 19.     gen dr1    = iptw + mdiff1
+ 20.     gen diff   = mu1 - mu0
+ 21. 
+.     * The identical score, expressed as two prediction errors.
+.     gen double via_resid = diff + a*(y-mu1)/p - (1-a)*(y-mu0)/(1-p)
+ 22.     assert abs(dr1-via_resid) < 1e-5*(1+abs(iptw)) if !missing(dr1)
+ 23. 
+. **# 5.3. Trace an observation before averaging
+.     * For JST, find panel_id 111 and period 2007 in Figure_04_scores.csv.
+.     * With US onset in 2007, invwt = 1/p. Earlier comparison years
+.     * can have positive leads even when their current treatment is zero.
+.     * At the last horizon, inspect each row before taking the average.
+.     * Each WLS intercept makes its own weighted residuals sum to zero.
+.     * Compare diff with dr1 within a row, then compare their means.
+.     if `h' == $lp_horizon {
+ 24.         preserve
+ 25.         keep if !missing(dr1)
+ 26.         gen double residual = y - cond(a==1,mu1,mu0)
+ 27.         gen double correction = via_resid - diff
+ 28.         local unit
+ 29.         if $lp_example == 1 local unit country
+ 30.         keep `unit' `lp_id' `lp_time' a p invwt y mu1 mu0 diff ///
+>             residual correction via_resid dr1
+ 31.         rename (`lp_id' `lp_time') (panel_id period)
+ 32.         order `unit' panel_id period a p invwt y mu1 mu0 diff ///
+>             residual correction via_resid dr1
+ 33.         sort panel_id period
+ 34.         tabstat correction, by(a) statistics(n sum mean)
+ 35.         summarize diff dr1
+ 36.         export delimited using "`out'/Figure_04_scores.csv", nolabel replace
+ 37.         restore
+ 38.     }
+ 39. 
+.     * Follow one real observation through both ways of writing the score.
+.     if $lp_example == 1 & `h' == 5 {
+ 40.         preserve
+ 41.         keep if !missing(dr1)
+ 42.         summarize iptw mdiff1 dr1 diff
+ 43.         keep if a == 1
+ 44.         gen distance = abs(p - 0.20)
+ 45.         sort distance identifier year
+ 46.         local row "country year a p invwt y mu1 mu0 diff via_resid"
+ 47.         list `row' iptw mdiff1 dr1 in 1, noobs
+ 48.         export delimited `row' iptw mdiff1 dr1 in 1 ///
+>             using "`out'/Worked_example.csv", replace
+ 49.         restore
+ 50.     }
+ 51. **# 5.4. Average the scores and compute a country-based standard error
+.     * A regression on one with nocons returns the ordinary mean.
+.     * Keep each country's years together and resample the existing scores.
+.     * The two outcome fits have already used the inverse weights.
+.     gen one    = 1
+ 52.     quietly count if a==1 & !missing(dr1)
+ 53.     local n1 = r(N)
+ 54.     quietly summarize diff if !missing(dr1), meanonly
+ 55.     local md = r(mean)
+ 56.     quietly summarize invwt if !missing(dr1), meanonly
+ 57.     local mw = r(max)
+ 58. 
+.     quietly summarize iptw if !missing(dr1), meanonly
+ 59.     local iw = r(mean)
+ 60.     quietly summarize mdiff1 if !missing(dr1), meanonly
+ 61.     local aug = r(mean)
+ 62. 
+.     * Resample countries for the mean of the already constructed scores.
+.     xtset, clear
+ 63.     quietly regress dr1 one, nocons ///
+>         vce(bootstrap, cluster(`lp_id') reps($lp_reps) seed($lp_seed))
+ 64.     post `results' (`h') (e(N)) (`n1') (_b[one]) (_se[one]) ///
+>         (`md') (`mw') (`iw') (`aug')
+ 65.     xtset `lp_id' `lp_time'
+ 66.     drop avg_y y mu0 mu1 iptw mdiff1 dr1 diff one via_resid
+ 67. }
+(647 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(784 missing values generated)
+(784 missing values generated)
+(784 missing values generated)
+(647 missing values generated)
+(784 missing values generated)
+
+Panel variable: identifier (strongly balanced)
+ Time variable: year, 1965 to 2017
+         Delta: 1 unit
+(647 missing values generated)
+(672 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(807 missing values generated)
+(784 missing values generated)
+(807 missing values generated)
+(647 missing values generated)
+(807 missing values generated)
+
+Panel variable: identifier (strongly balanced)
+ Time variable: year, 1965 to 2017
+         Delta: 1 unit
+(647 missing values generated)
+(697 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(830 missing values generated)
+(784 missing values generated)
+(830 missing values generated)
+(647 missing values generated)
+(830 missing values generated)
+
+Panel variable: identifier (strongly balanced)
+ Time variable: year, 1965 to 2017
+         Delta: 1 unit
+(647 missing values generated)
+(722 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(853 missing values generated)
+(784 missing values generated)
+(853 missing values generated)
+(647 missing values generated)
+(853 missing values generated)
+
+Panel variable: identifier (strongly balanced)
+ Time variable: year, 1965 to 2017
+         Delta: 1 unit
+(647 missing values generated)
+(747 missing values generated)
+(647 missing values generated)
+(647 missing values generated)
+(876 missing values generated)
+(784 missing values generated)
+(876 missing values generated)
+(647 missing values generated)
+(876 missing values generated)
+(876 observations deleted)
+
+Summary for variables: correction
+Group variable: a 
+
+       a |         N       Sum      Mean
+---------+------------------------------
+       0 |       392 -1.88e-08 -4.80e-11
+       1 |        57 -7.79e-07 -1.37e-08
+---------+------------------------------
+   Total |       449 -7.98e-07 -1.78e-09
+----------------------------------------
+
+    Variable |        Obs        Mean    Std. dev.       Min        Max
+-------------+---------------------------------------------------------
+        diff |        449   -.0080986    .0257088   -.135979   .0853721
+         dr1 |        449   -.0080986    .0694607  -.5267067   .4550447
+(file ../outputs/log_change/Figure_04_scores.csv not found)
+file ../outputs/log_change/Figure_04_scores.csv saved
+(876 observations deleted)
+
+    Variable |        Obs        Mean    Std. dev.       Min        Max
+-------------+---------------------------------------------------------
+        iptw |        449   -.0405142    1.109868  -23.12482   2.606565
+      mdiff1 |        449    .0324157    1.086334  -2.773378   22.59812
+         dr1 |        449   -.0080986    .0694607  -.5267067   .4550447
+        diff |        449   -.0080986    .0257088   -.135979   .0853721
+(392 observations deleted)
+
+  +--------------------------------------------------------------------------------------------------------------+
+  | country | year | a |        p |    invwt |        y |      mu1 |      mu0 |     diff |  via_resid |     iptw |
+  | Denmark | 1994 | 1 | .1959559 | 5.103189 | .0627886 | .0702128 | .0469945 | .0232183 | -.01466849 | .3204222 |
+  |--------------------------------------------------------------------------------------------------------------|
+  |                         mdiff1                       |                             dr1                       |
+  |                      -.3350907                       |                       -.0146685                       |
+  +--------------------------------------------------------------------------------------------------------------+
+(file ../outputs/log_change/Worked_example.csv not found)
+file ../outputs/log_change/Worked_example.csv saved
+
+Panel variable: identifier (strongly balanced)
+ Time variable: year, 1965 to 2017
+         Delta: 1 unit
+
+. postclose `results'
+
+. 
+. **# 6. Read the coefficients and plot the responses
+. use "`estimates'", clear
+
+. * Each band is pointwise. The CSV keeps ate and se in the original
+. * estimation units. effect and the four endpoints are in graph units.
+. gen double effect = $lp_scale * ate
+
+. gen double low90  = $lp_scale * (ate - 1.64*se)
+
+. gen double high90 = $lp_scale * (ate + 1.64*se)
+
+. gen double low95  = $lp_scale * (ate - 1.96*se)
+
+. gen double high95 = $lp_scale * (ate + 1.96*se)
+
+. format ate se m_diff ipw augmentation %10.7f
+
+. list h N treated ate se m_diff max_w, noobs
+
+  +---------------------------------------------------------------------+
+  | h     N   treated          ate          se       m_diff       max_w |
+  |---------------------------------------------------------------------|
+  | 1   541        67    0.0015857   0.0017975    0.0015857   155.04784 |
+  | 2   518        63   -0.0029991   0.0018700   -0.0029991   155.04784 |
+  | 3   495        59   -0.0067492   0.0024472   -0.0067492   155.04784 |
+  | 4   472        58   -0.0059943   0.0020468   -0.0059943   155.04784 |
+  | 5   449        57   -0.0080986   0.0028686   -0.0080986   155.04784 |
+  +---------------------------------------------------------------------+
+
+. list h ipw augmentation ate, noobs
+
+  +------------------------------------------+
+  | h          ipw   augmenta~n          ate |
+  |------------------------------------------|
+  | 1    0.0019443   -0.0003586    0.0015857 |
+  | 2   -0.0091298    0.0061307   -0.0029991 |
+  | 3   -0.0237205    0.0169713   -0.0067492 |
+  | 4   -0.0351200    0.0291258   -0.0059943 |
+  | 5   -0.0405142    0.0324157   -0.0080986 |
+  +------------------------------------------+
+
+. export delimited using "`out'/Figure_04.csv", replace
+(file ../outputs/log_change/Figure_04.csv not found)
+file ../outputs/log_change/Figure_04.csv saved
+
+. 
+. **# 6.1. Export the graph for the selected application
+. * The JAE and JST plots use the same score formula and different labels.
+. graph set window fontface "Palatino Linotype"
+
+. capture graph set print fontface "Palatino Linotype"
+
+. if "`jst'" != "" {
+.     local axis_title "$lp_unit"
+.     local sub "JST release 6, 18 economies"
+.     if $lp_leads local sub "`sub', crisis leads through each horizon"
+.     local ticks
+.     if "$lp_target" == "log_change" {
+.         local axis_title "Growth gap (100 × log change)"
+.         quietly summarize low95, meanonly
+.         local floor = min(0,floor(r(min)))
+.         quietly summarize high95, meanonly
+.         local ceil = max(0,ceil(r(max)))
+.         local ticks "`floor'(1)`ceil'"
+.     }
+.     twoway ///
+>         (rarea low95 high95 h, fcolor("229 236 242") lcolor("142 164 180") ///
+>             lpattern(dash) lwidth(thin)) ///
+>         (rarea low90 high90 h, fcolor("189 213 226") lcolor("93 132 151") ///
+>             lwidth(thin)) ///
+>         (function y=0, range(1 $lp_horizon) lcolor(gs7) lpattern(shortdash)) ///
+>         (connected effect h, lcolor("25 62 88") mcolor("25 62 88") ///
+>             msymbol(O) msize(medium) lwidth(medthick)), ///
+>         xlabel(1(1)$lp_horizon, labsize(medsmall)) ///
+>         ylabel(`ticks', angle(horizontal) grid glcolor(gs14) labsize(medsmall)) ///
+>         xtitle("Years since crisis onset", size(medsmall)) ///
+>         ytitle("`axis_title'", size(medsmall)) ///
+>         title("$lp_label", ///
+>             size(medlarge) color(black)) ///
+>         subtitle("`sub'", ///
+>             size(medsmall) color(gs5)) ///
+>         legend(order(4 "Estimate" 2 "90% interval" 1 "95% interval") ///
+>             rows(1) size(medsmall) region(lcolor(white))) ///
+>         note("The baseline is the crisis year. Pointwise intervals use $lp_reps country bootstrap replications." /
+> //
+>             "Data from Jordà, Schularick and Taylor (2017), Macrohistory Database, release 6.", ///
+>             size(small) color(gs5)) ///
+>         graphregion(color(white)) plotregion(color(white)) ///
+>         xsize(8) ysize(5.3) name(JST_IRF, replace)
+. }
+
+. else {
+.     twoway ///
+>         (rarea low95 high95 h, fcolor("229 236 242") lcolor("166 183 198") ///
+>             lpattern(dash) lwidth(thin)) ///
+>         (rarea low90 high90 h, fcolor("189 213 226") lcolor("93 132 151") ///
+>             lwidth(thin)) ///
+>         (function y=0, range(1 $lp_horizon) lcolor(gs7) lpattern(shortdash)) ///
+>         (connected effect h, lcolor("25 62 88") mcolor("25 62 88") ///
+>             msymbol(O) msize(medium) lwidth(medthick)), ///
+>         xlabel(1(1)$lp_horizon, labsize(medsmall)) ///
+>         ylabel(, angle(horizontal) grid glcolor(gs14) labsize(medsmall) ///
+>             format(%8.3g)) ///
+>         xtitle("Horizon ($lp_period)", size(medsmall)) ///
+>         ytitle("$lp_unit", size(medsmall)) ///
+>         title("$lp_label", size(medium) color(black)) ///
+>         legend(order(4 "Estimate" 2 "90% interval" 1 "95% interval") ///
+>             rows(1) size(small) region(lcolor(white))) ///
+>         graphregion(color(white)) plotregion(color(white)) ///
+>         xsize(7.5) ysize(4.5) name(Figure_04, replace)
+. }
+
+. graph export "`out'/Figure_04.pdf", replace
+file ../outputs/log_change/Figure_04.pdf saved as PDF format
+
+. graph export "`out'/Figure_04.png", width(3600) replace
+(file ../outputs/log_change/Figure_04.png not found)
+file ../outputs/log_change/Figure_04.png saved as PNG format
+
+. log close lp_jae
+      name:  lp_jae
+       log:  C:\Users\jamel\Downloads\LP_IPW_Stata_JAE_Public_v5\code\../outputs/log_change/Figure_04.log
+  log type:  text
+ closed on:  31 Dec 2026, 11:34:31
+--------------------------------------------------------------------------------------------------------------------
