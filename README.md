@@ -6,6 +6,7 @@ This repository houses the code and data to accompany the [Jamel Saadaoui's **Ec
 
 |Blog Topic (EconMacro link) |Codes and Data (Github Repository)|Date|
 |:----|:----|:----|
+|[Doubly-Robust LP with Stata](https://www.jamelsaadaoui.com/a-step-by-step-guide-to-doubly-robust-local-projections-with-stata-aipw-and-ipwra/)| ["A Step-by-Step Guide to Doubly Robust Local Projections with Stata: AIPW and IPWRA"](https://github.com/JamelSaadaoui/EconMacroBlog/tree/main/A_Step-by-Step_Guide_to_Doubly_Robust_Local_Projections_with_Stata%20AIPW_and_IPWRA) | December 31, 2026 |
 |[Threshold VAR with Stata](https://www.jamelsaadaoui.com/translating-balke-restat-2000-from-rats-to-stata-part-2/)| ["Translating Balke REStat 2000 from RATS to Stata – Part 2"](https://github.com/JamelSaadaoui/EconMacroBlog/tree/main/Threshold_VAR_with_Stata/Balke_TVAR_2026) | December 25, 2026 |
 |[Quantile Panel LP with Stata and Python](https://www.jamelsaadaoui.com/quantile-panel-local-projections-stata-python-user-guide/)| ["Quantile Panel Local Projections with Stata and Python: A User Guide"](https://github.com/JamelSaadaoui/EconMacroBlog/tree/main/Quantile_Panel_LP_with_Stata_and_Python_A_User_Guide) | December 13, 2026 |
 |[Black Marble in Stata](https://www.jamelsaadaoui.com/mapping-china-nighttime-lights-stata-black-marble/)| ["Mapping China’s Nighttime Lights in Stata: From Provinces to Prefectures"](https://github.com/JamelSaadaoui/EconMacroBlog/tree/main/China_BlackMarble_Stata) | December 4, 2026 |
