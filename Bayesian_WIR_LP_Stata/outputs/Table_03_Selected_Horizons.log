@@ -1,0 +1,304 @@
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+      name:  <unnamed>
+       log:  C:\Users\jamel\Downloads\Bayesian_WIR_LP_Stata\outputs/Table_03_Selected_Horizons.log
+  log type:  text
+ opened on:   2 Jan 2027, 08:30:36
+
+. 
+. **# 2. Settings to adapt to a new application
+. // Use a single excluded instrument and a single endogenous regressor.
+. // Data must be tsset; define a continuous monthly time index.
+. // A level response uses Fh.y. Change it only if your estimand differs.
+. local dataset "data/Saadaoui_2026_JCE.dta"
+
+. local timevar Period
+
+. local outcome lwti
+
+. local maxh 48
+
+. local ylags 3
+
+. local xlags 2
+
+. local controls "llwip D.llgop l2lwip D.l2lgop"
+
+. local shocks "lpri lpri_jp"
+
+. local instruments "D2.pri D2.pri_jp"
+
+. local labels "US-China Japan-China"
+
+. local draws 500000  // Optional posterior simulation check
+
+. 
+. use "`dataset'", clear
+
+. tsset `timevar'
+
+Time variable: Period, 1990m1 to 2022m2
+        Delta: 1 month
+
+. sort `timevar'
+
+. 
+. **# 3. Exact Gaussian ratio posterior: Proposition 1
+. // Conditional on the estimated covariance, (pi,gamma) is Gaussian.
+. // The WIR prior is flat in these reduced-form coefficients.
+. // beta = gamma/pi. Keep the covariance of the two equations.
+. // The CDF uses both possible signs of the denominator.
+. // Flip both means when pi<0 (the ratio is unchanged).
+. // For a strong first stage, the omitted sign probability is < 7e-16.
+. // This shortcut improves numerical precision, not the identification.
+. 
+. mata:
+------------------------------------------------- mata (type end to exit) -------------------------------------------------------------------------------------------------------------------------------
+: real scalar wir_cdf(real scalar b, real rowvector m, real matrix V)
+> {
+>     real scalar a,c,s,r
+>     if (m[1]<0) m=-m
+>     a = -m[1]/sqrt(V[1,1])
+>     s = sqrt(V[2,2]+b^2*V[1,1]-2*b*V[1,2])
+>     c = (b*m[1]-m[2])/s
+>     if (a < -8) return(normal(c))
+>     r = (V[1,2]-b*V[1,1])/(sqrt(V[1,1])*s)
+>     r = max((-1,min((1,r))))
+>     return(normal(a)+normal(c)-2*binormal(a,c,r))
+> }
+
+: 
+: real scalar wir_q(real scalar p, real rowvector m, real matrix V)
+> {
+>     real scalar l,u,b,i
+>     l=-1
+>     u=1
+>     for(i=1;i<=100;i++) {
+>         if(wir_cdf(l,m,V)<=p) break
+>         l=2*l
+>     }
+>     for(i=1;i<=100;i++) {
+>         if(wir_cdf(u,m,V)>=p) break
+>         u=2*u
+>     }
+>     if(wir_cdf(l,m,V)>p | wir_cdf(u,m,V)<p) _error(3498)
+>     for(i=1;i<=100;i++) {
+>         b=(l+u)/2
+>         if(wir_cdf(b,m,V)<p) l=b
+>         else u=b
+>         if(abs(u-l)<1e-12*(1+abs(b))) break
+>     }
+>     return((l+u)/2)
+> }
+
+: 
+: // Independent standard normals have an exact Cauchy ratio.
+: // This tests the weak-instrument branch, including denominator signs.
+: assert(abs(wir_q(.975,(0,0),I(2))-tan(pi()*.475))<1e-8)
+
+: assert(abs(wir_q(.025,(0,0),I(2))+tan(pi()*.475))<1e-8)
+
+: 
+: void wir_est(string scalar zname, string scalar xname,
+>     string scalar yname)
+> {
+>     real colvector z
+>     real matrix W,U,S,V
+>     real rowvector m,d
+>     real scalar b,se
+>     z=st_data(.,zname)
+>     W=st_data(.,(xname,yname))
+> 
+>     // Frisch-Waugh-Lovell: regress residual x and y on residual z.
+>     m=quadcross(z,W)/quadcross(z,z)
+>     U=W-z*m
+> 
+>     // HC0 sandwich, including the off-diagonal covariance.
+>     S=(z:*U)/quadcross(z,z)
+>     V=quadcross(S,S)
+>     assert(det(V)>0)
+>     b=m[2]/m[1]
+>     d=(-b,1)/m[1]
+>     se=sqrt(d*V*d')
+>     st_matrix("RF",m)
+>     st_matrix("V_RF",V)
+>     st_numscalar("beta_iv",b)
+>     st_numscalar("se_iv",se)
+>     st_numscalar("q025",wir_q(.025,m,V))
+>     st_numscalar("q05",wir_q(.05,m,V))
+>     st_numscalar("q50",wir_q(.5,m,V))
+>     st_numscalar("q95",wir_q(.95,m,V))
+>     st_numscalar("q975",wir_q(.975,m,V))
+> }
+
+:  
+: // Direct simulation alternative for the selected horizons.
+: // Cholesky(V) maps independent draws to the joint Gaussian.
+: // No truncation or rejection of small first-stage coefficients.
+: void wir_sim(real scalar R)
+> {
+>     real matrix D
+>     real colvector ratio
+>     real rowvector m
+>     m=st_matrix("RF")
+>     D=J(R,1,1)*m+rnormal(R,2,0,1)*cholesky(st_matrix("V_RF"))'
+>     ratio=sort(D[,2]:/D[,1],1)
+>     assert(sum(ratio:>=.)==0)
+>     st_numscalar("sim025",ratio[ceil(.025*R)])
+>     st_numscalar("sim50",ratio[ceil(.5*R)])
+>     st_numscalar("sim975",ratio[ceil(.975*R)])
+> }
+
+: end
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+. 
+. **# 4. Estimate both applications, horizon by horizon
+. // All three regressions use exactly the same complete-case sample.
+. // Stata's time-series operators handle gaps before residualization.
+. // The HC1 first-stage F is reported separately for comparability
+. // with Table A1 in the JCE replication. Inference uses HC0.
+. 
+. tempfile estimates
+
+. tempname results
+
+. postfile `results' str16 dyad int h long N double ///
+>     pi gamma cov_pi_gamma Fstat iv se native_iv native_se ///
+>     iv90lo iv90hi iv95lo iv95hi ///
+>     wir90lo wir90hi wir95lo wir95hi wir sim025 sim50 sim975 ///
+>     using "`estimates'", replace
+(file C:\Users\jamel\AppData\Local\Temp\ST_65d8_v6q1_000001.tmp not found)
+
+. 
+. local count : word count `shocks'
+
+. forvalues j=1/`count' {
+  2.     local shock : word `j' of `shocks'
+  3.     local instrument : word `j' of `instruments'
+  4.     local dyad : word `j' of `labels'
+  5.     local X "L(1/`ylags').`outcome' L(1/`xlags').`shock'"
+  6.     local X "`X' `controls'"
+  7. 
+.     forvalues h=0/`maxh' {
+  8.         preserve
+  9.         quietly gen double y_h=F`h'.`outcome'
+ 10.         quietly gen double z=`instrument'
+ 11. 
+.         // Native IV-GMM benchmark; e(sample) fixes the shared sample.
+.         quietly ivregress gmm y_h `X' (`shock'=z), vce(robust)
+ 12.         scalar native_b=_b[`shock']
+ 13.         scalar native_se=_se[`shock']
+ 14.         quietly gen byte sample=e(sample)
+ 15.         local n=e(N)
+ 16. 
+.         // Estimate the first-stage F by native robust OLS.
+.         quietly regress `shock' z `X' if sample, vce(robust)
+ 17.         scalar firstF=(_b[z]/_se[z])^2
+ 18. 
+.         // Residualize on identical controls, including a constant.
+.         quietly regress z `X' if sample
+ 19.         quietly predict double z_res if sample, residuals
+ 20.         quietly regress `shock' `X' if sample
+ 21.         quietly predict double x_res if sample, residuals
+ 22.         quietly regress y_h `X' if sample
+ 23.         quietly predict double y_res if sample, residuals
+ 24.         quietly keep if sample
+ 25. 
+.         mata: wir_est("z_res","x_res","y_res")
+ 26.         // Native GMM uses numerical matrix operations on original controls.
+.         // Allow small numerical differences from residualization.
+.         assert abs(beta_iv-native_b)<1e-5
+ 27.         assert abs(se_iv-native_se)<1e-5
+ 28. 
+.         scalar sim025=.
+ 29.         scalar sim50=.
+ 30.         scalar sim975=.
+ 31.         if ("`dyad'"=="US-China" & inlist(`h',6,30,32)) | ///
+>            ("`dyad'"=="Japan-China" & inlist(`h',12,48)) {
+ 32.             mata: wir_sim(`draws')
+ 33.         }
+ 34.         post `results' ("`dyad'") (`h') (`n') ///
+>             (RF[1,1]) (RF[1,2]) (V_RF[1,2]) (firstF) ///
+>             (beta_iv) (se_iv) (native_b) (native_se) ///
+>             (beta_iv-invnormal(.95)*se_iv) ///
+>             (beta_iv+invnormal(.95)*se_iv) ///
+>             (beta_iv-invnormal(.975)*se_iv) ///
+>             (beta_iv+invnormal(.975)*se_iv) ///
+>             (q05) (q95) (q025) (q975) (q50) (sim025) (sim50) (sim975)
+ 35.         restore
+ 36.     }
+ 37. }
+
+. postclose `results'
+
+. use "`estimates'", clear
+
+. sort dyad h
+
+. isid dyad h
+
+. gen double b_check=abs(iv-native_iv)
+
+. gen double se_check=abs(se-native_se)
+
+. summarize b_check se_check
+
+    Variable |        Obs        Mean    Std. dev.       Min        Max
+-------------+---------------------------------------------------------
+     b_check |         98    9.45e-07    1.10e-06          0   5.79e-06
+    se_check |         98    3.84e-07    5.48e-07          0   3.00e-06
+
+. 
+. **# 5. Table 3: selected estimates and pointwise 95% intervals
+. keep if (dyad=="US-China" & inlist(h,6,30,32)) | ///
+>         (dyad=="Japan-China" & inlist(h,12,48))
+(93 observations deleted)
+
+. preserve
+
+. keep dyad h wir wir95lo wir95hi sim025 sim50 sim975
+
+. export delimited using "outputs/Table_03_Simulation_Check.csv", replace
+file outputs/Table_03_Simulation_Check.csv saved
+
+. list, noobs sepby(dyad)
+
+  +------------------------------------------------------------------------------------------+
+  |        dyad    h     wir95lo     wir95hi         wir      sim025       sim50      sim975 |
+  |------------------------------------------------------------------------------------------|
+  | Japan-China   12   -.6004385    .0495263   -.2463536   -.6011568   -.2462411    .0495072 |
+  | Japan-China   48    .0504578    .7825785    .4153861    .0512775    .4153302    .7825621 |
+  |------------------------------------------------------------------------------------------|
+  |    US-China    6   -.3133473   -.0392374   -.1739588   -.3133863   -.1737551   -.0397624 |
+  |    US-China   30   -.0017587    .3919049    .1999841   -.0019483    .1998828    .3914493 |
+  |    US-China   32    .0649595    .4388494    .2545758    .0650805    .2542706    .4384499 |
+  +------------------------------------------------------------------------------------------+
+
+. restore
+
+. keep dyad h iv iv95lo iv95hi wir wir95lo wir95hi
+
+. format iv* wir* %9.3f
+
+. list, noobs sepby(dyad)
+
+  +--------------------------------------------------------------------------+
+  |        dyad    h       iv   iv95lo   iv95hi   wir95lo   wir95hi      wir |
+  |--------------------------------------------------------------------------|
+  | Japan-China   12   -0.246   -0.565    0.072    -0.600     0.050   -0.246 |
+  | Japan-China   48    0.415    0.055    0.776     0.050     0.783    0.415 |
+  |--------------------------------------------------------------------------|
+  |    US-China    6   -0.174   -0.310   -0.038    -0.313    -0.039   -0.174 |
+  |    US-China   30    0.200    0.004    0.396    -0.002     0.392    0.200 |
+  |    US-China   32    0.255    0.069    0.441     0.065     0.439    0.255 |
+  +--------------------------------------------------------------------------+
+
+. export delimited using "outputs/Table_03_Selected_Horizons.csv", replace
+file outputs/Table_03_Selected_Horizons.csv saved
+
+. log close
+      name:  <unnamed>
+       log:  C:\Users\jamel\Downloads\Bayesian_WIR_LP_Stata\outputs/Table_03_Selected_Horizons.log
+  log type:  text
+ closed on:   2 Jan 2027, 08:30:49
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------

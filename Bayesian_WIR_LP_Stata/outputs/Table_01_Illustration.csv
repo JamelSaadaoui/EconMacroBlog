@@ -1,0 +1,3 @@
+scenario,pi,gamma,iv_ratio
+Strong first stage,.5,-.1,-.2000000029802322
+Near-zero first stage,.05,-.0099999998,-.1999999955296516
